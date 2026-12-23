@@ -623,6 +623,137 @@ class VerificationResult:
 _FENCED_CODE_RE = re.compile(r"(```|~~~).*?(?:\1|\Z)", re.DOTALL)
 _INLINE_CODE_RE = re.compile(r"`[^`\n]{1,500}`")
 _UNCHECKED_BOX_RE = re.compile(r"(?m)^[ \t]{0,16}[-*+][ \t]{0,16}\[[ \t]\][^\n]*$")
+_MAX_MARK_SPAN = 500
+
+
+def _is_word_char(ch: str) -> bool:
+    return ch.isalnum() or ch == "_"
+
+
+def _unwrap_markdown_delim(
+    text: str,
+    delim: str,
+    *,
+    allow_space_edges: bool = False,
+    max_span: int = _MAX_MARK_SPAN,
+) -> str:
+    """Linear-time removal of balanced single-line Markdown delimiters, keeping inner text."""
+    if delim not in text:
+        return text
+    dlen = len(delim)
+    dchar = delim[0]
+    max_run = 3 if dlen == 2 else 1
+    n = len(text)
+    out: list[str] = []
+    pos = 0
+    next_delim = -2
+
+    while pos < n:
+        if next_delim < pos:
+            next_delim = text.find(delim, pos)
+        if next_delim == -1:
+            out.append(text[pos:])
+            break
+        start = next_delim
+
+        # Measure the full consecutive run of dchar starting at start
+        run_end = start + dlen
+        while run_end < n and text[run_end] == dchar:
+            run_end += 1
+        run_len = run_end - start
+
+        # Skip runs longer than valid emphasis/code marks in one jump (O(n) on repeated marks)
+        if run_len > max_run or (start > 0 and text[start - 1] == dchar):
+            out.append(text[pos:run_end])
+            pos = run_end
+            continue
+
+        content_start = start + dlen
+        if content_start >= n:
+            out.append(text[pos:])
+            break
+
+        # Validate opening boundary
+        valid_open = True
+        if allow_space_edges:
+            if text[content_start] == "\n":
+                valid_open = False
+        else:
+            if start > 0 and _is_word_char(text[start - 1]):
+                valid_open = False
+            elif run_len == 3:
+                # For ***bold italic*** during the ** pass, content begins with * followed by non-space
+                if start + 3 >= n or text[start + 3].isspace() or text[start + 3] == dchar:
+                    valid_open = False
+            elif text[content_start].isspace() or text[content_start] == dchar:
+                valid_open = False
+
+        if not valid_open:
+            out.append(text[pos:run_end])
+            pos = run_end
+            continue
+
+        # Look only at the next occurrence of delim so total work is strictly linear
+        search_from = start + 3 if run_len == 3 else content_start
+        close = text.find(delim, search_from)
+        if close == -1:
+            out.append(text[pos:])
+            break
+
+        next_delim = close
+        close_end = close + dlen
+        span_len = close - content_start
+
+        valid_close = (
+            span_len > 0
+            and span_len <= max_span
+            and "\n" not in text[content_start:close]
+        )
+        if valid_close:
+            if allow_space_edges:
+                if close_end < n and text[close_end] == dchar:
+                    valid_close = False
+            else:
+                if text[close - 1].isspace() or (text[close - 1] == dchar and run_len != 3):
+                    valid_close = False
+                else:
+                    # For ***bold italic*** during ** pass, one trailing * may remain after close_end
+                    after_close = close_end
+                    if run_len == 3 and after_close < n and text[after_close] == dchar:
+                        after_close += 1
+                    if after_close < n and (
+                        _is_word_char(text[after_close]) or text[after_close] == dchar
+                    ):
+                        valid_close = False
+
+        if valid_close:
+            out.append(text[pos:start])
+            out.append(text[content_start:close])
+            pos = close_end
+            continue
+
+        out.append(text[pos:content_start])
+        pos = content_start
+
+    return "".join(out)
+
+
+def _strip_markdown_emphasis(text: str, *, unwrap_inline_code: bool = False) -> str:
+    """Linear-time removal of **, *, __, _ (and optionally single `) marks, keeping words."""
+    if not text:
+        return ""
+    cleaned = text
+    if "**" in cleaned:
+        cleaned = _unwrap_markdown_delim(cleaned, "**")
+    if "__" in cleaned:
+        cleaned = _unwrap_markdown_delim(cleaned, "__")
+    if "*" in cleaned:
+        cleaned = _unwrap_markdown_delim(cleaned, "*")
+    if "_" in cleaned:
+        cleaned = _unwrap_markdown_delim(cleaned, "_")
+    if unwrap_inline_code and "`" in cleaned:
+        cleaned = _unwrap_markdown_delim(cleaned, "`", allow_space_edges=True)
+    return cleaned
 
 
 def _strip_html_comments(text: str) -> str:
@@ -656,15 +787,16 @@ def _strip_quote_lines(text: str) -> str:
     )
 
 
-def _strip_quotes_and_code(text: str) -> str:
+def _strip_quotes_and_code(text: str, *, unwrap_inline_code: bool = False) -> str:
     if not text:
         return ""
     cleaned = _strip_html_comments(text)
     if "```" in cleaned or "~~~" in cleaned:
         cleaned = _FENCED_CODE_RE.sub(" ", cleaned)
     cleaned = _strip_quote_lines(cleaned)
-    if "`" in cleaned:
+    if not unwrap_inline_code and "`" in cleaned:
         cleaned = _INLINE_CODE_RE.sub(" ", cleaned)
+    cleaned = _strip_markdown_emphasis(cleaned, unwrap_inline_code=unwrap_inline_code)
     return cleaned
 
 
@@ -976,7 +1108,6 @@ _HTML_TAG_CANDIDATE_RE = re.compile(
     r"^<(?:/?[A-Za-z][A-Za-z0-9:-]{0,63}(?:\s[^<>]{0,1000})?/?|https?://[^<>\s]{1,1000})>$",
     re.DOTALL,
 )
-_INLINE_BACKTICK_UNWRAP_RE = re.compile(r"`([^`\n]{1,500})`")
 
 _MAX_LINK_LABEL_LEN = 512
 _MAX_LINK_TARGET_LEN = 1024
@@ -1187,8 +1318,6 @@ def _asks_to_claim_before_starting(text: str) -> bool:
         cleaned = _FENCED_CODE_RE.sub(" ", cleaned)
     cleaned = _strip_quote_lines(cleaned)
     cleaned = _strip_markdown_links_and_html(cleaned)
-    if "`" in cleaned:
-        cleaned = _INLINE_BACKTICK_UNWRAP_RE.sub(r"\1", cleaned)
     for sentence, _ in _split_policy_sentences(cleaned, already_sanitized=True):
         if _CLAIM_FIRST_NEGATION_RE.search(sentence) is not None:
             continue
@@ -1200,9 +1329,10 @@ def _asks_to_claim_before_starting(text: str) -> bool:
 def _has_triage_body_signal(body_clean: str) -> bool:
     if not body_clean:
         return False
-    if _TRIAGE_BODY_RE.search(body_clean) is not None:
+    normalized = _strip_markdown_emphasis(body_clean, unwrap_inline_code=True)
+    if _TRIAGE_BODY_RE.search(normalized) is not None:
         return True
-    for sentence in _split_comment_sentences(body_clean):
+    for sentence in _split_comment_sentences(normalized):
         match = _TRIAGE_WAIT_BEFORE_RE.search(sentence)
         if match is None:
             continue
@@ -1410,7 +1540,8 @@ def _split_policy_sentences(
 
     sentences: list[tuple[str, bool]] = []
     for block_text, is_heading_or_list in blocks:
-        for part in _SENTENCE_SPLIT_RE.split(block_text):
+        unmarked = _strip_markdown_emphasis(block_text, unwrap_inline_code=True)
+        for part in _SENTENCE_SPLIT_RE.split(unmarked):
             s = re.sub(r"\s+", " ", part).strip()
             if s:
                 is_short_item = is_heading_or_list and len(s.split()) <= 6
@@ -1753,6 +1884,7 @@ class Verifier:
         title = str(issue_data.get("title") or "")
         body = str(issue_data.get("body") or "")
         body_clean = _strip_quotes_and_code(body)
+        body_for_triage = _strip_quotes_and_code(body, unwrap_inline_code=True)
         raw_labels = issue_data.get("labels") or []
         norm_labels = [
             _normalize_label(lbl["name"])
@@ -1764,7 +1896,7 @@ class Verifier:
         if (
             any(_TRIAGE_LABEL_RE.search(lbl) for lbl in norm_labels)
             or _TRIAGE_TITLE_RE.search(title) is not None
-            or _has_triage_body_signal(body_clean)
+            or _has_triage_body_signal(body_for_triage)
         ):
             reasons.append("needs_triage_or_design")
 

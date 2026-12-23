@@ -1926,11 +1926,16 @@ class TestVerifier(unittest.TestCase):
             "html_comment_open": ("<!--" * ((size // 4) + 1))[:size],
             "spaces": " " * size,
             "newlines": "\n" * size,
+            "stars": "*" * size,
+            "underscores": "_" * size,
+            "bold_a": ("**a" * ((size // 3) + 1))[:size],
+            "backticks": "`" * size,
         }
         funcs = (
             ("_analyze_policy_text", verifier._analyze_policy_text),
             ("_asks_to_claim_before_starting", verifier._asks_to_claim_before_starting),
             ("_has_triage_body_signal", verifier._has_triage_body_signal),
+            ("_classify_comment_claim", verifier._classify_comment_claim),
         )
         for name, payload in patterns.items():
             for func_name, func in funcs:
@@ -1943,6 +1948,85 @@ class TestVerifier(unittest.TestCase):
                         1.0,
                         f"{func_name} took {elapsed:.3f}s on 100 KB {name}",
                     )
+
+    def test_markdown_emphasis_and_code_marks_ignored_without_altering_identifiers_or_comment_code(self):
+        # Policy conflict matches with **, *, __, and backticks same as plain sentence
+        for text in (
+            "We do **not** accept AI-generated pull requests.",
+            "We do *not* accept AI-generated pull requests.",
+            "We do __not__ accept AI-generated pull requests.",
+            "We do _not_ accept AI-generated pull requests.",
+            "We do `not` accept AI-generated pull requests.",
+            "We do not accept **AI-generated** pull requests.",
+            "AI-generated PRs are **not** allowed.",
+        ):
+            with self.subTest(policy_conflict=text):
+                stub = StubGitHub(contributing=text)
+                res = Verifier(stub.make_client()).verify_issue("org/repo", 42)
+                self.assertEqual(res.status, "blocked")
+                self.assertEqual(res.reasons, ("policy_conflict",))
+
+        # Comment claims with bold/italic match same as plain versions
+        stub_strong = StubGitHub(
+            issue=_issue_payload(comments=1),
+            timeline_pages=[_comment_event(body="I'm **working** on this", days_ago=2)],
+        )
+        res_strong = Verifier(stub_strong.make_client()).verify_issue("org/repo", 42)
+        self.assertEqual(res_strong.status, "blocked")
+        self.assertEqual(res_strong.reasons, ("active_claim",))
+
+        stub_weak = StubGitHub(
+            issue=_issue_payload(comments=1),
+            timeline_pages=[_comment_event(body="I'd like to *take* this one", days_ago=2)],
+        )
+        res_weak = Verifier(stub_weak.make_client()).verify_issue("org/repo", 42)
+        self.assertEqual(res_weak.status, "uncertain")
+        self.assertEqual(res_weak.reasons, ("possible_claim",))
+
+        # Inline code in a comment keeps its existing behavior (ignored as code, not a claim)
+        stub_code_comment = StubGitHub(
+            issue=_issue_payload(comments=1),
+            timeline_pages=[_comment_event(body="`I'm working on this`", days_ago=2)],
+        )
+        res_code_comment = Verifier(stub_code_comment.make_client()).verify_issue("org/repo", 42)
+        self.assertEqual(res_code_comment.status, "eligible")
+        self.assertEqual(res_code_comment.reasons, ())
+
+        # Issue-body "not ready" notice with bold/italic/backtick marks -> needs_triage_or_design
+        for body in (
+            "This issue is **not** ready for contributions yet.",
+            "This issue is *not* ready for contributions yet.",
+            "This issue is `not` ready for contributions yet.",
+        ):
+            with self.subTest(triage_body=body):
+                stub_triage = StubGitHub(issue=_issue_payload(body=body))
+                res_triage = Verifier(stub_triage.make_client()).verify_issue("org/repo", 42)
+                self.assertEqual(res_triage.status, "uncertain")
+                self.assertEqual(res_triage.reasons, ("needs_triage_or_design",))
+
+        # Claim-first note works with bold/italic marks
+        stub_cf = StubGitHub(contributing="Please **comment** to *claim* before starting.")
+        res_cf = Verifier(stub_cf.make_client()).verify_issue("org/repo", 42)
+        self.assertEqual(res_cf.status, "eligible")
+        self.assertIn(
+            "This project asks you to claim the issue before starting.",
+            res_cf.limitations,
+        )
+
+        # Preserves underscores inside identifiers, list bullets, and lone '*' in expressions
+        self.assertEqual(
+            verifier._strip_markdown_emphasis("Keep my_var_name and a * b intact."),
+            "Keep my_var_name and a * b intact.",
+        )
+        self.assertEqual(
+            verifier._strip_markdown_emphasis("* bullet item\n* **bold** item"),
+            "* bullet item\n* bold item",
+        )
+        # List bullet "* **No** AI" in CONTRIBUTING still recognized as short list item
+        stub_bullet = StubGitHub(contributing="* **No** AI\n* Be kind")
+        res_bullet = Verifier(stub_bullet.make_client()).verify_issue("org/repo", 42)
+        self.assertEqual(res_bullet.status, "uncertain")
+        self.assertEqual(res_bullet.reasons, ("policy_restriction",))
 
 
 if __name__ == "__main__":
