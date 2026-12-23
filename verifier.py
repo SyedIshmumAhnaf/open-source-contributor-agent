@@ -22,6 +22,8 @@ import requests
 
 API_BASE = "https://api.github.com"
 DEFAULT_TIMEOUT = (5, 20)
+DEFAULT_MAX_REQUESTS = 300
+SEARCH_MIN_INTERVAL_SECONDS = 2.5
 MAX_SINGLE_SLEEP_SECONDS = 120.0
 MAX_TOTAL_SLEEP_SECONDS = 300.0
 MAX_TRANSIENT_RETRIES = 2
@@ -127,7 +129,7 @@ def _is_github_api_url(url: str) -> bool:
     )
 
 
-def _is_github_web_url(url: Any) -> bool:
+def is_github_web_url(url: Any) -> bool:
     if not isinstance(url, str) or not url.startswith("https://github.com/"):
         return False
     if any(ch.isspace() for ch in url):
@@ -205,16 +207,50 @@ class PaginatedResult:
     pages_fetched: int
 
 
+def _rate_limit_resource(url: str) -> str:
+    if urlsplit(url).path.startswith("/search/"):
+        return "search"
+    return "core"
+
+
+class SearchPacer:
+    """Spaces consecutive /search/ requests across one or more GitHubClients."""
+
+    def __init__(
+        self,
+        min_interval: float = SEARCH_MIN_INTERVAL_SECONDS,
+        monotonic: Callable[[], float] | None = None,
+    ) -> None:
+        self.min_interval: float = float(min_interval)
+        self._monotonic: Callable[[], float] = monotonic or time.monotonic
+        self._last_start: float | None = None
+        self.resource_reset_at: dict[str, float] = {}
+
+    def wait_before_search(self, sleep: Callable[[float], Any]) -> float:
+        now = float(self._monotonic())
+        waited = 0.0
+        if self._last_start is not None:
+            elapsed = now - self._last_start
+            if elapsed < self.min_interval:
+                waited = self.min_interval - elapsed
+                sleep(waited)
+                now = float(self._monotonic())
+        self._last_start = now
+        return waited
+
+
 class GitHubClient:
     """Serial, budgeted, rate-limit-aware read-only GitHub API client."""
 
     def __init__(
         self,
         headers: dict[str, str] | None = None,
-        max_requests: int = 150,
+        max_requests: int = DEFAULT_MAX_REQUESTS,
         http_get: Callable[..., Any] | None = None,
         sleep: Callable[[float], Any] | None = None,
         now: Callable[[], datetime | float] | None = None,
+        monotonic: Callable[[], float] | None = None,
+        search_pacer: SearchPacer | None = None,
     ) -> None:
         if max_requests < 0:
             raise ValueError("max_requests must be non-negative")
@@ -223,11 +259,17 @@ class GitHubClient:
         self._http_get: Callable[..., Any] = http_get or requests.get
         self._sleep: Callable[[float], Any] = sleep or time.sleep
         self._now: Callable[[], datetime | float] = now or (lambda: datetime.now(timezone.utc))
+        self._search_pacer: SearchPacer = (
+            search_pacer
+            if search_pacer is not None
+            else SearchPacer(monotonic=monotonic)
+        )
 
         self.requests_made: int = 0
         self.total_sleep_seconds: float = 0.0
         self.stopped: bool = False
         self.stop_reason: str | None = None
+        self._resource_reset_at: dict[str, float] = {}
 
     def __repr__(self) -> str:
         return (
@@ -293,6 +335,57 @@ class GitHubClient:
 
         return float(60 * (2 ** rate_limit_retries))
 
+    def _record_resource_reset(self, resp_headers: Any, default_resource: str) -> None:
+        remaining = _get_header(resp_headers, "x-ratelimit-remaining")
+        if remaining is None or remaining.strip() != "0":
+            return
+        reset_hdr = _get_header(resp_headers, "x-ratelimit-reset")
+        if reset_hdr is None:
+            return
+        try:
+            reset_ts = float(reset_hdr.strip())
+        except ValueError:
+            return
+        res_hdr = _get_header(resp_headers, "x-ratelimit-resource")
+        resource = res_hdr.strip().lower() if res_hdr and res_hdr.strip() else default_resource
+        prev = self._resource_reset_at.get(resource, 0.0)
+        if reset_ts > prev:
+            self._resource_reset_at[resource] = reset_ts
+        if resource == "search":
+            pacer_prev = self._search_pacer.resource_reset_at.get(resource, 0.0)
+            if reset_ts > pacer_prev:
+                self._search_pacer.resource_reset_at[resource] = reset_ts
+
+    def _wait_for_resource_reset(self, resource: str) -> None:
+        reset_ts = self._resource_reset_at.get(resource)
+        if resource == "search":
+            pacer_reset = self._search_pacer.resource_reset_at.get(resource)
+            if pacer_reset is not None and (reset_ts is None or pacer_reset > reset_ts):
+                reset_ts = pacer_reset
+        if reset_ts is None:
+            return
+
+        wait = reset_ts - self._now_timestamp()
+        if wait <= 0:
+            self._resource_reset_at.pop(resource, None)
+            if resource == "search":
+                self._search_pacer.resource_reset_at.pop(resource, None)
+            return
+
+        if (
+            wait > MAX_SINGLE_SLEEP_SECONDS
+            or self.total_sleep_seconds + wait > MAX_TOTAL_SLEEP_SECONDS
+        ):
+            self.stopped = True
+            self.stop_reason = f"rate-limit reset wait ({wait:.1f}s) for {resource} exceeds cap"
+            raise RateLimitError(self.stop_reason)
+
+        self._sleep(wait)
+        self.total_sleep_seconds += wait
+        self._resource_reset_at.pop(resource, None)
+        if resource == "search":
+            self._search_pacer.resource_reset_at.pop(resource, None)
+
     def _request_json_with_headers(
         self,
         url: str,
@@ -301,6 +394,7 @@ class GitHubClient:
         if not _is_github_api_url(url):
             raise InvalidURLError("refused non-GitHub API URL")
 
+        resource = _rate_limit_resource(url)
         transient_retries = 0
         rate_limit_retries = 0
 
@@ -311,6 +405,10 @@ class GitHubClient:
                 raise BudgetExhaustedError(
                     f"request budget exhausted ({self.max_requests})"
                 )
+
+            self._wait_for_resource_reset(resource)
+            if resource == "search":
+                self._search_pacer.wait_before_search(self._sleep)
 
             self.requests_made += 1
             try:
@@ -404,7 +502,9 @@ class GitHubClient:
             except ValueError as exc:
                 raise InvalidResponseError("invalid JSON response") from exc
 
-            return data, getattr(resp, "headers", None)
+            resp_headers = getattr(resp, "headers", None)
+            self._record_resource_reset(resp_headers, resource)
+            return data, resp_headers
 
     def get_json(
         self,
@@ -586,15 +686,38 @@ _FIRST_PERSON_RE = re.compile(r"\b(?:i|i['’]m|i['’]d|i['’]ll|i['’]ve|me|
 _BROAD_CLAIM_WORDING_PATTERNS = (
     re.compile(r"\bwork(?:ing)?\s+on\b", re.IGNORECASE),
     re.compile(r"\btake\s+(?:this|it|over)\b", re.IGNORECASE),
+    re.compile(r"\btake\s+care\s+of\s+(?:this|it)\b", re.IGNORECASE),
+    re.compile(r"\bcontribut(?:e|ing)\s+to\s+(?:this(?:\s+issue)?|it|the\s+issue)\b", re.IGNORECASE),
+    re.compile(r"\b(?:opened|submitted|created)\s+(?:#|GH-)\d+\b", re.IGNORECASE),
     re.compile(r"\bpick\s+(?:this|it)\s+up\b|\bpick\s+up\s+(?:this|it)\b", re.IGNORECASE),
-    re.compile(r"\bclaim(?:ing|ed)?\b", re.IGNORECASE),
-    re.compile(r"\bassign(?:ed|ing)?\b", re.IGNORECASE),
-    re.compile(r"\bgive\s+(?:this|it)\s+a\s+(?:try|shot|go)\b", re.IGNORECASE),
+    re.compile(r"\bclaim(?:ing|ed)?\s+(?:this(?:\s+issue)?|it|the\s+issue)\b", re.IGNORECASE),
     re.compile(
-        r"\b(?:submit|open|send|create|put\s+up)\s+(?:a\s+)?(?:pr|pull\s+request|fix|patch)\b",
+        r"\b(?:be\s+assigned(?:\s+to\s+(?:this(?:\s+issue)?|it|the\s+issue))?"
+        r"|assign\s+(?:me|this(?:\s+issue)?\s+to\s+me|it\s+to\s+me|the\s+issue\s+to\s+me)"
+        r"|assigned\s+to\s+me)\b",
         re.IGNORECASE,
     ),
+    re.compile(r"\bgive\s+(?:this|it)\s+a\s+(?:try|shot|go)\b", re.IGNORECASE),
     re.compile(r"\bi\s+can\s+help\b", re.IGNORECASE),
+    re.compile(r"\b(?:i\s+have|i['’]ve\s+got|i\s+have\s+got)\s+(?:a\s+)?(?:fix|patch)\b", re.IGNORECASE),
+    re.compile(r"\blet\s+me\s+(?:handle|take|fix|work\s+on)\s+(?:this|it)\b", re.IGNORECASE),
+    re.compile(
+        r"\b(?:i['’]m|i\s+am)\s+(?:currently\s+|just\s+)?"
+        r"(?:on\s+it|claiming\s+this|taking\s+this|looking\s+into\s+(?:this|it)"
+        r"|going\s+to\s+(?:tackle|handle|fix)\s+(?:this|it|the\s+issue|a\s+fix))\b",
+        re.IGNORECASE,
+    ),
+    re.compile(r"\bi\s+started\s+working\s+on\b", re.IGNORECASE),
+)
+
+_BROAD_PR_SUBMISSION_RE = re.compile(
+    r"\b(?:submit|open|send|create|put\s+up)\s+(?:a\s+)?(?:pr|pull\s+request|fix|patch)\b",
+    re.IGNORECASE,
+)
+
+_CONDITIONAL_FIRST_PERSON_RE = re.compile(
+    r"\b(?:when|whenever|if|before|after|once|while|every\s+time)\s+i\b",
+    re.IGNORECASE,
 )
 
 _IMPLICIT_FIRST_PERSON_CLAIM_PATTERNS = (
@@ -604,7 +727,19 @@ _IMPLICIT_FIRST_PERSON_CLAIM_PATTERNS = (
         r"(?:a\s+)?(?:pr|pull\s+request|fix|patch|this)\b",
         re.IGNORECASE,
     ),
+    re.compile(
+        r"^\s*(?:on\s+it|claiming\s+this|taking\s+this|started\s+working\s+on"
+        r"|looking\s+into\s+(?:this|it)"
+        r"|going\s+to\s+(?:tackle|handle|fix)\s+(?:this|it|the\s+issue|a\s+fix)"
+        r"|pr\s+incoming"
+        r"|let\s+me\s+(?:handle|take|fix|work\s+on)\s+(?:this|it)"
+        r"|interested\s+in\s+(?:contributing\s+to|working\s+on|taking|fixing)\s+(?:this|it)"
+        r"|(?:opened|submitted|created)\s+(?:#|GH-)\d+)\b",
+        re.IGNORECASE,
+    ),
 )
+
+_CLAUSE_SPLIT_RE = re.compile(r"[,;]")
 
 _WITHDRAWAL_PATTERNS = (
     re.compile(r"\bno\s+longer\s+working\s+on\b", re.IGNORECASE),
@@ -662,12 +797,25 @@ def _classify_sentence_claim(sentence: str) -> tuple[str | None, bool]:
     if claim_kind is None:
         if any(pat.search(sentence) is not None for pat in _IMPLICIT_FIRST_PERSON_CLAIM_PATTERNS):
             claim_kind = "weak"
-        elif _FIRST_PERSON_RE.search(sentence) is not None:
-            for pat in _BROAD_CLAIM_WORDING_PATTERNS:
-                for match in pat.finditer(sentence):
-                    if not _is_negated_in_clause(sentence, match.start()):
-                        claim_kind = "weak"
+        else:
+            for clause in _CLAUSE_SPLIT_RE.split(sentence):
+                if _FIRST_PERSON_RE.search(clause) is None:
+                    continue
+                for pat in _BROAD_CLAIM_WORDING_PATTERNS:
+                    for match in pat.finditer(clause):
+                        if not _is_negated_in_clause(clause, match.start()):
+                            claim_kind = "weak"
+                            break
+                    if claim_kind is not None:
                         break
+                if claim_kind is None:
+                    for match in _BROAD_PR_SUBMISSION_RE.finditer(clause):
+                        prefix = clause[:match.start()]
+                        if _CONDITIONAL_FIRST_PERSON_RE.search(prefix) is not None:
+                            continue
+                        if not _is_negated_in_clause(clause, match.start()):
+                            claim_kind = "weak"
+                            break
                 if claim_kind is not None:
                     break
 
@@ -763,47 +911,67 @@ _DISCLOSURE_RE = re.compile(
     r"\b(?:disclose|disclosed|disclosure|declare|declared|declaration|indicate|mention|state|note|label|tag)\b",
     re.IGNORECASE,
 )
+_DISCOURAGE_RE = re.compile(
+    r"\b(?:discourage[sd]?|discouraging|refrain\s+from"
+    r"|avoid\s+(?:submitting|opening|sending|posting|contributing))\b",
+    re.IGNORECASE,
+)
+_NEGATED_DISCOURAGE_RE = re.compile(
+    r"\b(?:do\s+not|don['’]t|not|never)\s+discourage\b",
+    re.IGNORECASE,
+)
 
-# Direct bans on AI-made contributions (eligible for policy_conflict when unconditional)
+# Direct bans on AI-made contributions (policy_conflict when unconditional;
+# policy_restriction when conditioned in both README and CONTRIBUTING)
+_OPT_QUAL = (
+    r"(?:(?:entirely|fully|solely|purely|exclusively|wholly|"
+    r"unreviewed|untested|unverified|undisclosed|low[- ]quality|"
+    r"slop|spam|drive[- ]by|blindly|verbatim|copy[- ]pasted)\s+)*"
+)
 _AI_MADE_ADJ = r"(?:ai|a\.i\.|llm|llms|generative\s+ai)[- ](?:generated|assisted|written|created|authored|produced)"
 _AI_NOUN = r"(?:ai|a\.i\.|llm|llms|large\s+language\s+models?|generative\s+ai|gen\s*ai|chatgpt|copilot|claude|coding\s+agents?|ai\s+tools?|ai\s+agents?)"
 _WORK_NOUN = r"(?:contributions?|pull\s+requests?|prs?|patches?|code|submissions?|commits?|issues?|work|changes|content)"
-_GENERATED_BY_AI = rf"(?:that\s+(?:are|were)\s+)?(?:generated|written|created|authored|produced|made)\s+(?:by|with|using)\s+(?:an?\s+)?{_AI_NOUN}"
+_GENERATED_BY_AI = (
+    rf"(?:that\s+(?:are|were)\s+)?{_OPT_QUAL}"
+    rf"(?:generated|written|created|authored|produced|made)\s+{_OPT_QUAL}"
+    rf"(?:by|with|using)\s+(?:an?\s+)?{_AI_NOUN}"
+)
 
 _DIRECT_AI_CONTRIB_BAN_PATTERNS = (
-    # "We do not accept/allow/merge/submit AI-generated/AI-assisted work"
-    # or "We do not accept pull requests that are generated by AI"
+    # "We do not accept/allow/merge/submit [low-quality] AI-generated/AI-assisted work"
+    # or "We do not accept pull requests that are [fully] generated by AI"
     re.compile(
         rf"\b(?:do\s+not|don['’]t|must\s+not|cannot|can['’]t|will\s+not|won['’]t|may\s+not|never)\s+"
         rf"(?:accept|allow|permit|merge|submit|open|contain|include)\s+"
-        rf"(?:any\s+)?(?:{_AI_MADE_ADJ}(?:\s+or\s+{_AI_MADE_ADJ})?\s+{_WORK_NOUN}"
+        rf"(?:any\s+)?{_OPT_QUAL}(?:{_AI_MADE_ADJ}(?:\s+or\s+{_AI_MADE_ADJ})?\s+{_WORK_NOUN}"
         rf"|{_WORK_NOUN}\s+{_GENERATED_BY_AI})\b",
         re.IGNORECASE,
     ),
-    # "We ban/forbid/prohibit/reject AI-generated contributions"
+    # "We ban/forbid/prohibit/reject [low-quality] AI-generated contributions"
     re.compile(
         rf"\b(?:ban|bans|forbid|forbids|prohibit|prohibits|reject|rejects)\s+"
-        rf"(?:any\s+)?(?:{_AI_MADE_ADJ}(?:\s+or\s+{_AI_MADE_ADJ})?\s+{_WORK_NOUN}"
+        rf"(?:any\s+)?{_OPT_QUAL}(?:{_AI_MADE_ADJ}(?:\s+or\s+{_AI_MADE_ADJ})?\s+{_WORK_NOUN}"
         rf"|{_WORK_NOUN}\s+{_GENERATED_BY_AI})\b",
         re.IGNORECASE,
     ),
-    # "AI-generated contributions / PRs generated by AI are prohibited / not accepted / closed"
+    # "[Low-quality] AI-generated contributions / PRs [written entirely] by AI are prohibited / not accepted / closed"
     re.compile(
-        rf"\b(?:{_AI_MADE_ADJ}(?:\s+or\s+{_AI_MADE_ADJ})?\s+{_WORK_NOUN}"
+        rf"\b{_OPT_QUAL}(?:{_AI_MADE_ADJ}(?:\s+or\s+{_AI_MADE_ADJ})?\s+{_WORK_NOUN}"
         rf"|{_WORK_NOUN}\s+{_GENERATED_BY_AI})\s+"
         rf"(?:(?:are|is)\s+(?:strictly\s+)?(?:not\s+accepted|not\s+allowed|not\s+permitted|not\s+welcome|prohibited|banned|forbidden|disallowed|rejected|automatically\s+closed)"
         rf"|will\s+be\s+(?:closed|rejected))\b",
         re.IGNORECASE,
     ),
-    # "Code/PRs must not be generated/written by AI"
+    # "Code/PRs must not be [fully] generated/written [entirely] by AI"
     re.compile(
         rf"\b{_WORK_NOUN}\s+(?:must\s+not|cannot|can['’]t|may\s+not|should\s+not)\s+"
-        rf"be\s+(?:generated|written|created|authored|produced)\s+(?:by|with|using)\s+(?:an?\s+)?{_AI_NOUN}\b",
+        rf"be\s+{_OPT_QUAL}(?:generated|written|created|authored|produced)\s+{_OPT_QUAL}"
+        rf"(?:by|with|using)\s+(?:an?\s+)?{_AI_NOUN}\b",
         re.IGNORECASE,
     ),
-    # "No AI-generated ..." or "No AI contributions/PRs/code"
+    # "No [low-quality] AI-generated ..." or "No AI contributions/PRs/code"
     re.compile(
-        rf"\bno\s+(?:{_AI_MADE_ADJ}|{_AI_NOUN}\s+{_WORK_NOUN})\b",
+        rf"\bno\s+{_OPT_QUAL}(?:{_AI_MADE_ADJ}|{_AI_NOUN}\s+{_WORK_NOUN})\b",
         re.IGNORECASE,
     ),
     # "Don't / Do not / Must not use AI/LLMs to write/generate ..."
@@ -815,18 +983,24 @@ _DIRECT_AI_CONTRIB_BAN_PATTERNS = (
 )
 
 
-def _split_policy_sentences(text: str) -> list[str]:
-    """Join wrapped lines within paragraphs/list items, then split into sentences."""
+def _split_policy_sentences(text: str) -> list[tuple[str, bool]]:
+    """Join wrapped lines within paragraphs/list items, then split into sentences.
+
+    Returns (sentence, is_short_heading_or_list_item) pairs.
+    """
     cleaned = _HTML_COMMENT_RE.sub(" ", text)
     cleaned = _FENCED_CODE_RE.sub(" ", cleaned)
 
-    blocks: list[str] = []
+    blocks: list[tuple[str, bool]] = []
     current: list[str] = []
+    current_is_list = False
 
     def _flush() -> None:
+        nonlocal current_is_list
         if current:
-            blocks.append(" ".join(current))
+            blocks.append((" ".join(current), current_is_list))
             current.clear()
+        current_is_list = False
 
     for raw_line in cleaned.splitlines():
         stripped = raw_line.strip()
@@ -837,12 +1011,13 @@ def _split_policy_sentences(text: str) -> list[str]:
         heading_m = _MD_HEADING_RE.match(raw_line)
         if heading_m is not None:
             _flush()
-            blocks.append(heading_m.group(1).strip())
+            blocks.append((heading_m.group(1).strip(), True))
             continue
 
         list_m = _MD_LIST_ITEM_RE.match(raw_line)
         if list_m is not None:
             _flush()
+            current_is_list = True
             current.append(list_m.group(1).strip())
             continue
 
@@ -850,33 +1025,53 @@ def _split_policy_sentences(text: str) -> list[str]:
 
     _flush()
 
-    sentences: list[str] = []
-    for block in blocks:
-        for part in _SENTENCE_SPLIT_RE.split(block):
+    sentences: list[tuple[str, bool]] = []
+    for block_text, is_heading_or_list in blocks:
+        for part in _SENTENCE_SPLIT_RE.split(block_text):
             s = re.sub(r"\s+", " ", part).strip()
             if s:
-                sentences.append(s)
+                is_short_item = is_heading_or_list and len(s.split()) <= 6
+                sentences.append((s, is_short_item))
     return sentences
 
 
-def _analyze_policy_text(text: str) -> tuple[bool, bool, bool]:
+def _analyze_policy_text(
+    text: str,
+    *,
+    file_kind: str = "contributing",
+) -> tuple[bool, bool, bool]:
     """Return (has_conflict, has_restriction, has_disclosure_only)."""
     has_conflict = False
     has_restriction = False
     has_disclosure = False
+    is_contributing = file_kind.lower() == "contributing"
 
-    for sentence in _split_policy_sentences(text):
+    for sentence, is_short_heading_or_list in _split_policy_sentences(text):
         if not _AI_TERM_RE.search(sentence):
             continue
 
-        if _BAN_RE.search(sentence) and not _NEGATED_BAN_RE.search(sentence):
-            if _CONDITION_RE.search(sentence):
+        has_ban = _BAN_RE.search(sentence) is not None and _NEGATED_BAN_RE.search(sentence) is None
+        is_direct_ban = any(
+            pat.search(sentence) is not None for pat in _DIRECT_AI_CONTRIB_BAN_PATTERNS
+        )
+        has_condition = _CONDITION_RE.search(sentence) is not None
+
+        if has_ban and is_direct_ban:
+            if has_condition:
                 has_restriction = True
-            elif any(pat.search(sentence) is not None for pat in _DIRECT_AI_CONTRIB_BAN_PATTERNS):
-                has_conflict = True
             else:
-                has_restriction = True
-        elif _CONTRIB_TERM_RE.search(sentence) and _DISCLOSURE_RE.search(sentence):
+                has_conflict = True
+        elif (
+            _CONTRIB_TERM_RE.search(sentence)
+            and _DISCOURAGE_RE.search(sentence)
+            and not _NEGATED_DISCOURAGE_RE.search(sentence)
+        ):
+            has_restriction = True
+        elif is_contributing and has_ban and (
+            _CONTRIB_TERM_RE.search(sentence) is not None or is_short_heading_or_list
+        ):
+            has_restriction = True
+        elif not has_ban and _CONTRIB_TERM_RE.search(sentence) and _DISCLOSURE_RE.search(sentence):
             has_disclosure = True
 
     return has_conflict, has_restriction, has_disclosure
@@ -933,6 +1128,10 @@ class Verifier:
         self._client = client
         self._policy_cache: dict[str, _PolicyOutcome] = {}
 
+    @property
+    def client(self) -> GitHubClient:
+        return self._client
+
     def verify_issue(self, repo: str, number: int) -> VerificationResult:
         if not isinstance(repo, str) or not _REPO_RE.match(repo.strip()):
             raise ValueError(f"invalid repo format: {repo!r}")
@@ -946,7 +1145,7 @@ class Verifier:
         limitations: list[str] = []
 
         def _add_url(url: Any) -> None:
-            if _is_github_web_url(url):
+            if is_github_web_url(url):
                 evidence_urls.append(url)
 
         def _has_blocker() -> bool:
@@ -1026,7 +1225,7 @@ class Verifier:
         if issue_comments_count is not None and issue_comments_count > commented_count:
             timeline_complete = False
 
-        tl_reasons, tl_urls, tl_data_complete = self._evaluate_timeline(
+        tl_reasons, tl_urls, tl_data_complete, tl_limitations = self._evaluate_timeline(
             timeline_events,
             repo_clean,
             number,
@@ -1037,6 +1236,7 @@ class Verifier:
         reasons.extend(tl_reasons)
         for u in tl_urls:
             _add_url(u)
+        limitations.extend(tl_limitations)
 
         if timeline_complete:
             checks_completed.append("timeline")
@@ -1192,7 +1392,7 @@ class Verifier:
                 return f"{parts[0]}/{parts[1]}"
 
         html_url = src_issue.get("html_url")
-        if _is_github_web_url(html_url):
+        if is_github_web_url(html_url):
             parts = urlsplit(html_url).path.strip("/").split("/")
             if len(parts) >= 2:
                 return f"{parts[0]}/{parts[1]}"
@@ -1223,10 +1423,12 @@ class Verifier:
         repo: str,
         number: int,
         closing_re: re.Pattern[str],
-    ) -> tuple[list[str], list[str], bool]:
+    ) -> tuple[list[str], list[str], bool, list[str]]:
         reasons: list[str] = []
         urls: list[str] = []
+        tl_limitations: list[str] = []
         data_complete = True
+        human_comment_count = 0
         repo_lower = repo.lower()
 
         connected_counts: dict[Any, int] = {}
@@ -1254,14 +1456,14 @@ class Verifier:
                     pr_reason = self._classify_pr(src_issue, closing_re)
                     if pr_reason is not None:
                         reasons.append(pr_reason)
-                        if _is_github_web_url(src_issue.get("html_url")):
+                        if is_github_web_url(src_issue.get("html_url")):
                             urls.append(src_issue["html_url"])
                 else:
                     if src_issue.get("number") == number:
                         continue
                     if str(src_issue.get("state") or "").lower() == "open":
                         reasons.append("related_issue")
-                        if _is_github_web_url(src_issue.get("html_url")):
+                        if is_github_web_url(src_issue.get("html_url")):
                             urls.append(src_issue["html_url"])
 
             elif ev_type == "connected":
@@ -1275,17 +1477,18 @@ class Verifier:
             elif ev_type == "parent_issue_added":
                 reasons.append("related_issue")
                 parent_issue = ev.get("parent_issue")
-                if isinstance(parent_issue, dict) and _is_github_web_url(
+                if isinstance(parent_issue, dict) and is_github_web_url(
                     parent_issue.get("html_url")
                 ):
                     urls.append(parent_issue["html_url"])
-                elif _is_github_web_url(ev.get("html_url")):
+                elif is_github_web_url(ev.get("html_url")):
                     urls.append(ev["html_url"])
 
             elif ev_type == "commented":
                 user = ev.get("user") or ev.get("actor")
                 if _is_bot_user(user):
                     continue
+                human_comment_count += 1
                 login = (
                     str(user.get("login")).lower()
                     if isinstance(user, dict) and user.get("login")
@@ -1297,7 +1500,7 @@ class Verifier:
                     user_claims.pop(login, None)
                 elif kind == "strong":
                     created_dt = _parse_iso_utc(ev.get("created_at"))
-                    html_url = ev.get("html_url") if _is_github_web_url(ev.get("html_url")) else None
+                    html_url = ev.get("html_url") if is_github_web_url(ev.get("html_url")) else None
                     user_claims[login] = ("strong", created_dt, html_url)
                 elif kind == "weak":
                     existing = user_claims.get(login)
@@ -1306,7 +1509,7 @@ class Verifier:
                         created_dt = _parse_iso_utc(ev.get("created_at"))
                         html_url = (
                             ev.get("html_url")
-                            if _is_github_web_url(ev.get("html_url"))
+                            if is_github_web_url(ev.get("html_url"))
                             else None
                         )
                         user_claims[login] = ("weak", created_dt, html_url)
@@ -1328,7 +1531,12 @@ class Verifier:
             if html_url:
                 urls.append(html_url)
 
-        return reasons, urls, data_complete
+        if human_comment_count > 0 and not user_claims:
+            tl_limitations.append(
+                f"{human_comment_count} comment(s) by people; no claim detected, read them before starting."
+            )
+
+        return reasons, urls, data_complete, tl_limitations
 
     def _connection_key(self, ev: dict[str, Any]) -> Any:
         for field in ("subject", "source"):
@@ -1358,7 +1566,7 @@ class Verifier:
             pr_reason = self._classify_pr(item, closing_re)
             if pr_reason is not None:
                 reasons.append(pr_reason)
-                if _is_github_web_url(item.get("html_url")):
+                if is_github_web_url(item.get("html_url")):
                     urls.append(item["html_url"])
 
         return reasons, urls
@@ -1424,11 +1632,13 @@ class Verifier:
                 completed = False
                 continue
 
-            has_conflict, has_restriction, has_disclosure = _analyze_policy_text(text)
+            has_conflict, has_restriction, has_disclosure = _analyze_policy_text(
+                text, file_kind=file_key
+            )
             file_html_url = (
                 file_data.get("html_url")
-                if isinstance(file_data, dict) and _is_github_web_url(file_data.get("html_url"))
-                else (entry_html_url if _is_github_web_url(entry_html_url) else None)
+                if isinstance(file_data, dict) and is_github_web_url(file_data.get("html_url"))
+                else (entry_html_url if is_github_web_url(entry_html_url) else None)
             )
             if has_conflict:
                 reasons.append("policy_conflict")

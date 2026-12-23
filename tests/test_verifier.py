@@ -21,6 +21,7 @@ from verifier import (
     NotFoundError,
     RateLimitError,
     RedirectError,
+    SearchPacer,
     VerificationResult,
     Verifier,
 )
@@ -1070,8 +1071,8 @@ class TestVerifier(unittest.TestCase):
         self.assertEqual(res.status, "blocked")
         self.assertEqual(res.evidence_urls, ())
 
-    def test_f1_f2_expanded_claims_sentences_and_withdrawals(self):
-        # F1 strong claims (all active_claim when within 30 days)
+    def test_expanded_claims_sentence_splitting_and_withdrawals(self):
+        # Strong claims (all active_claim when within 30 days)
         strong_phrases = (
             "I'm working on the fix",
             "I'm working on fixing this",
@@ -1095,7 +1096,7 @@ class TestVerifier(unittest.TestCase):
                 self.assertEqual(res.status, "blocked")
                 self.assertEqual(res.reasons, ("active_claim",))
 
-        # F1 broad + question-wrapped strong + F2 mixed claim/withdrawal -> possible_claim
+        # Broad + question-wrapped strong + mixed claim/withdrawal -> possible_claim
         broad_phrases = (
             "I want to work on this issue",
             "Can I be assigned to this?",
@@ -1105,6 +1106,28 @@ class TestVerifier(unittest.TestCase):
             "Working on this now",
             "I'm working on this, any objections?",
             "I'll submit a PR this week, I can't work on it before Friday",
+            "On it!",
+            "I'm on it",
+            "I am on it",
+            "Claiming this",
+            "I'm claiming this",
+            "Taking this",
+            "I am taking this",
+            "Started working on this",
+            "I started working on this",
+            "Looking into this",
+            "I'm looking into this",
+            "Going to tackle this",
+            "I'm going to handle this",
+            "I am going to fix this",
+            "PR incoming",
+            "I have a fix",
+            "I've got a patch",
+            "Let me handle this",
+            "I can take care of this one too",
+            "I would like to contribute to this issue",
+            "Interested in contributing to this",
+            "Opened #55 to fix this",
         )
         for phrase in broad_phrases:
             with self.subTest(possible=phrase):
@@ -1116,13 +1139,21 @@ class TestVerifier(unittest.TestCase):
                 self.assertEqual(res.status, "uncertain")
                 self.assertEqual(res.reasons, ("possible_claim",))
 
-        # F1 not claims -> eligible
+        # Non-claims (including conditional/third-person/variable-assignment) -> eligible
         not_claims = (
             "Please take a look",
             "I'll take a look",
             "This can take a while",
             "Has anyone claimed this?",
             "Are you working on this?",
+            "When I open a PR, CI fails",
+            "If I submit a PR, the bot complains",
+            "I assign a value to x",
+            "I claim that this is a bug",
+            "Someone opened a PR, I reviewed it",
+            "Someone opened #55 earlier",
+            "Is anyone interested in contributing to this?",
+            "Thanks for contributing to this repo",
         )
         for phrase in not_claims:
             with self.subTest(not_claim=phrase):
@@ -1134,7 +1165,7 @@ class TestVerifier(unittest.TestCase):
                 self.assertEqual(res.status, "eligible")
                 self.assertEqual(res.reasons, ())
 
-        # F2 "feel free to take over" cancels earlier claim; mixed comment does NOT cancel earlier claim
+        # "feel free to take over" cancels earlier claim; mixed comment does NOT cancel earlier claim
         stub_over = StubGitHub(
             issue=_issue_payload(comments=2),
             timeline_pages=[
@@ -1160,7 +1191,44 @@ class TestVerifier(unittest.TestCase):
         self.assertEqual(res_nc.status, "blocked")
         self.assertEqual(res_nc.reasons, ("active_claim",))
 
-    def test_f3_reporter_ownership_uses_f1_classifier(self):
+    def test_human_comments_without_claim_add_limitation_only(self):
+        # 2 human comments with no claim -> still eligible, limitation added
+        stub = StubGitHub(
+            issue=_issue_payload(comments=2),
+            timeline_pages=[
+                _comment_event(login="alice", body="Reproduced on Linux."),
+                _comment_event(login="bob", body="Same here on macOS."),
+            ],
+        )
+        res = Verifier(stub.make_client()).verify_issue("org/repo", 42)
+        self.assertEqual(res.status, "eligible")
+        self.assertEqual(res.reasons, ())
+        self.assertIn(
+            "2 comment(s) by people; no claim detected, read them before starting.",
+            res.limitations,
+        )
+
+        # Only bot comments -> no human-comment limitation
+        stub_bot = StubGitHub(
+            issue=_issue_payload(comments=1),
+            timeline_pages=[
+                _comment_event(login="triage-bot", user_type="Bot", body="Labeled."),
+            ],
+        )
+        res_bot = Verifier(stub_bot.make_client()).verify_issue("org/repo", 42)
+        self.assertEqual(res_bot.status, "eligible")
+        self.assertFalse(any("comment(s) by people" in lim for lim in res_bot.limitations))
+
+        # Human comment WITH claim -> no "no claim detected" limitation
+        stub_claim = StubGitHub(
+            issue=_issue_payload(comments=1),
+            timeline_pages=[_comment_event(login="alice", body="Can I pick this up?")],
+        )
+        res_claim = Verifier(stub_claim.make_client()).verify_issue("org/repo", 42)
+        self.assertEqual(res_claim.status, "uncertain")
+        self.assertFalse(any("comment(s) by people" in lim for lim in res_claim.limitations))
+
+    def test_reporter_ownership_uses_claim_classifier(self):
         bodies = (
             "I can submit a PR",
             "I'd like to work on this",
@@ -1175,7 +1243,18 @@ class TestVerifier(unittest.TestCase):
                 self.assertEqual(res.status, "uncertain")
                 self.assertIn("reporter_may_own", res.reasons)
 
-    def test_f4_policy_line_wrapping_and_ban_specificity(self):
+        # Non-claim issue bodies with conditional/assignment wording stay eligible
+        for body in (
+            "When I open a PR, CI fails with exit code 1.",
+            "If I assign a value to x, the parser crashes.",
+        ):
+            with self.subTest(non_claim_body=body):
+                stub = StubGitHub(issue=_issue_payload(body=body))
+                res = Verifier(stub.make_client()).verify_issue("org/repo", 42)
+                self.assertEqual(res.status, "eligible")
+                self.assertEqual(res.reasons, ())
+
+    def test_policy_line_wrapping_discouraging_and_ban_specificity(self):
         # Wrapped unconditional ban & direct LLM write ban -> policy_conflict (blocked)
         for text in (
             "We do not accept pull requests that are\ngenerated by AI.",
@@ -1187,13 +1266,16 @@ class TestVerifier(unittest.TestCase):
                 self.assertEqual(res.status, "blocked")
                 self.assertEqual(res.reasons, ("policy_conflict",))
 
-        # Wrapped conditional, unrelated AI+ban sentences, bare "- No AI", "fully" -> policy_restriction (uncertain)
+        # Wrapped conditional, unrelated AI+ban sentences, bare "- No AI", "fully", discouraging -> policy_restriction
         for text in (
             "Do not submit AI-generated code\nunless you have reviewed it.",
             "AI tools are allowed, but do not submit code you do not understand.",
             "Do not include your LLM API keys in commits.",
             "- No AI\n- Be respectful",
             "We do not accept pull requests that are fully generated by AI.",
+            "We discourage AI-generated pull requests.",
+            "Please refrain from submitting AI-assisted contributions.",
+            "Please avoid submitting AI-generated code.",
         ):
             with self.subTest(restriction=text):
                 stub = StubGitHub(contributing=text)
@@ -1201,7 +1283,59 @@ class TestVerifier(unittest.TestCase):
                 self.assertEqual(res.status, "uncertain")
                 self.assertEqual(res.reasons, ("policy_restriction",))
 
-    def test_f5_missing_issue_fields_and_unreadable_cross_reference_are_incomplete(self):
+        # Negated discouraging wording does not restrict
+        stub_ok = StubGitHub(contributing="We do not discourage AI tools for writing code.")
+        res_ok = Verifier(stub_ok.make_client()).verify_issue("org/repo", 42)
+        self.assertEqual(res_ok.status, "eligible")
+        self.assertEqual(res_ok.reasons, ())
+
+        # Short heading in CONTRIBUTING restricts; long unrelated list item does not
+        stub_heading = StubGitHub(contributing="## No LLMs\nPlease read the style guide.")
+        res_heading = Verifier(stub_heading.make_client()).verify_issue("org/repo", 42)
+        self.assertEqual(res_heading.status, "uncertain")
+        self.assertEqual(res_heading.reasons, ("policy_restriction",))
+
+        # Ordinary README prose mentioning LLMs/AI does not trigger policy_restriction
+        readme_clean_cases = (
+            "All of this comes from the graph and git history, with no LLM, so the same diff always gets the same answer.",
+            "AI peers from rival labs (Claude, Gemini, GPT) who own their work, review and reject each other's pull requests, and improve their own tools and rules.",
+            "- No AI\n- Built with pure Python",
+        )
+        for readme_text in readme_clean_cases:
+            with self.subTest(readme_clean=readme_text[:40]):
+                stub_rc = StubGitHub(contributing="Contributions are welcome.", readme=readme_text)
+                res_rc = Verifier(stub_rc.make_client()).verify_issue("org/repo", 42)
+                self.assertEqual(res_rc.status, "eligible")
+                self.assertEqual(res_rc.reasons, ())
+
+        # README still detects unconditional direct bans, conditional direct bans, and discouraging wording
+        stub_rb = StubGitHub(
+            contributing="Contributions are welcome.",
+            readme="We do not accept AI-generated pull requests.",
+        )
+        res_rb = Verifier(stub_rb.make_client()).verify_issue("org/repo", 42)
+        self.assertEqual(res_rb.status, "blocked")
+        self.assertEqual(res_rb.reasons, ("policy_conflict",))
+
+        for readme_restriction in (
+            "Do not submit AI-generated code unless you have reviewed it.",
+            "We do not accept pull requests that are fully generated by AI.",
+            "Pull requests written entirely by AI will be closed.",
+            "Low-quality AI-assisted contributions are not accepted.",
+            "We discourage AI-generated pull requests.",
+            "Please refrain from submitting AI-assisted contributions.",
+            "Please avoid submitting AI-generated code.",
+        ):
+            with self.subTest(readme_restriction=readme_restriction):
+                stub_rr = StubGitHub(
+                    contributing="Contributions are welcome.",
+                    readme=readme_restriction,
+                )
+                res_rr = Verifier(stub_rr.make_client()).verify_issue("org/repo", 42)
+                self.assertEqual(res_rr.status, "uncertain")
+                self.assertEqual(res_rr.reasons, ("policy_restriction",))
+
+    def test_missing_issue_fields_and_unreadable_cross_reference_are_incomplete(self):
         for field, bad_val in (
             ("state", None),
             ("locked", "false"),
@@ -1239,7 +1373,7 @@ class TestVerifier(unittest.TestCase):
                 self.assertIn("incomplete_timeline", res_cr.reasons)
                 self.assertNotIn("timeline", res_cr.checks_completed)
 
-    def test_f6_gh_prefix_reference_matching(self):
+    def test_gh_prefix_reference_matching(self):
         # Open "Fixes GH-42" in timeline -> competing_pr (blocked)
         pr_gh = _pr_item(number=301, state="open", body="Fixes GH-42")
         stub_tl = StubGitHub(
@@ -1265,7 +1399,7 @@ class TestVerifier(unittest.TestCase):
         self.assertEqual(res_421.status, "eligible")
         self.assertEqual(res_421.reasons, ())
 
-    def test_f7_rate_limit_exhaustion_stops_client_and_failed_policy_is_cached(self):
+    def test_rate_limit_exhaustion_stops_client_and_failed_policy_is_cached(self):
         # Rate-limit retries exhausted -> client stops for rest of run
         sleeps: list[float] = []
         calls = 0
@@ -1308,7 +1442,7 @@ class TestVerifier(unittest.TestCase):
         profile_calls = [c for c in stub_fail_pol.calls if "/community/profile" in c["url"]]
         self.assertEqual(len(profile_calls), 3)
 
-    def test_f8_403_with_only_retry_after_header_is_retried(self):
+    def test_403_with_only_retry_after_header_is_retried(self):
         sleeps: list[float] = []
         responses = [
             FakeResponse(
@@ -1327,6 +1461,176 @@ class TestVerifier(unittest.TestCase):
         self.assertEqual(data, {"ok": True})
         self.assertEqual(sleeps, [12.0])
         self.assertEqual(client.requests_made, 2)
+
+    def test_search_pacer_limits_46_searches_under_30_per_minute_and_exempts_wait_cap(self):
+        clock = [0.0]
+        search_starts: list[float] = []
+        non_search_sleeps: list[float] = []
+
+        def fake_sleep(seconds: float) -> None:
+            clock[0] += seconds
+
+        def fake_get(url, **kwargs):
+            if "/search/" in url:
+                search_starts.append(clock[0])
+                return FakeResponse(
+                    json_data={"total_count": 0, "incomplete_results": False, "items": []}
+                )
+            if url.endswith("/timeline"):
+                return FakeResponse(json_data=[])
+            if url.endswith("/community/profile"):
+                return FakeResponse(
+                    json_data=_profile_payload(repo="org/repo", contributing=False, readme=False)
+                )
+            return FakeResponse(json_data=_issue_payload(number=1))
+
+        pacer = SearchPacer(monotonic=lambda: clock[0])
+        discovery_client = GitHubClient(
+            max_requests=400,
+            http_get=fake_get,
+            sleep=fake_sleep,
+            now=lambda: NOW,
+            search_pacer=pacer,
+        )
+        verification_client = GitHubClient(
+            http_get=fake_get,
+            sleep=fake_sleep,
+            now=lambda: NOW,
+            search_pacer=pacer,
+        )
+
+        # 6 discovery searches
+        for i in range(6):
+            discovery_client.get_json(
+                "https://api.github.com/search/issues",
+                params={"q": f"test{i}", "per_page": 100},
+            )
+        # Non-search requests are not delayed
+        t_before_core = clock[0]
+        discovery_client.get_json("https://api.github.com/repos/org/repo/issues/1")
+        discovery_client.get_json("https://api.github.com/repos/org/repo/issues/2")
+        self.assertEqual(clock[0], t_before_core)
+
+        # 40 verification checks (each issues 1 /search/issues call; shared pacer with discovery)
+        v = Verifier(verification_client)
+        for i in range(1, 41):
+            res = v.verify_issue("org/repo", i)
+            self.assertEqual(res.status, "eligible")
+
+        self.assertEqual(len(search_starts), 46)
+        # Consecutive /search/ starts are always >= 2.5s apart
+        for a, b in zip(search_starts, search_starts[1:]):
+            self.assertGreaterEqual(b - a, 2.5)
+        # No 60s sliding window ever starts more than 30 searches
+        for start in search_starts:
+            in_window = sum(1 for t in search_starts if start <= t < start + 60.0)
+            self.assertLessEqual(in_window, 30)
+        # Spacing waits never count toward the 300s rate-limit wait cap
+        self.assertEqual(discovery_client.total_sleep_seconds, 0.0)
+        self.assertEqual(verification_client.total_sleep_seconds, 0.0)
+        self.assertFalse(verification_client.stopped)
+        # Even >300s of spacing alone never stops the client (130 * 2.5 = 325s)
+        extra_clock = [0.0]
+        extra_pacer = SearchPacer(monotonic=lambda: extra_clock[0])
+        extra_client = GitHubClient(
+            max_requests=200,
+            http_get=fake_get,
+            sleep=lambda s: extra_clock.__setitem__(0, extra_clock[0] + s),
+            now=lambda: NOW,
+            search_pacer=extra_pacer,
+        )
+        for i in range(130):
+            extra_client.get_json("https://api.github.com/search/issues", params={"q": str(i)})
+        self.assertGreater(extra_clock[0], 300.0)
+        self.assertEqual(extra_client.total_sleep_seconds, 0.0)
+        self.assertFalse(extra_client.stopped)
+
+    def test_proactive_wait_when_ratelimit_remaining_zero_and_default_300_cap(self):
+        # x-ratelimit-remaining: 0 waits before next request to SAME resource, not different resource
+        sleeps: list[float] = []
+        reset_epoch = int(NOW.timestamp()) + 20
+        responses = [
+            FakeResponse(
+                status_code=200,
+                json_data={"ok": 1},
+                headers={
+                    "x-ratelimit-remaining": "0",
+                    "x-ratelimit-reset": str(reset_epoch),
+                    "x-ratelimit-resource": "core",
+                },
+            ),
+            FakeResponse(status_code=200, json_data={"items": []}),
+            FakeResponse(status_code=200, json_data={"ok": 2}),
+        ]
+        clock = [0.0]
+
+        def fake_sleep(s: float) -> None:
+            sleeps.append(s)
+            clock[0] += s
+
+        client = GitHubClient(
+            http_get=lambda url, **kw: responses.pop(0),
+            sleep=fake_sleep,
+            now=lambda: NOW,
+            monotonic=lambda: clock[0],
+        )
+        client.get_json("https://api.github.com/repos/org/repo/issues/1")
+        self.assertEqual(sleeps, [])
+        # Search is a different resource -> not blocked by core's remaining=0
+        client.get_json("https://api.github.com/search/issues", params={"q": "x"})
+        self.assertEqual(sleeps, [])
+        # Next core request waits 20s BEFORE sending
+        client.get_json("https://api.github.com/repos/org/repo/issues/2")
+        self.assertEqual(sleeps, [20.0])
+        self.assertEqual(client.total_sleep_seconds, 20.0)
+
+        # Proactive wait exceeding 120s stops the client without sending the next request
+        calls_over = 0
+
+        def over_cap_get(url, **kw):
+            nonlocal calls_over
+            calls_over += 1
+            return FakeResponse(
+                status_code=200,
+                json_data={"ok": True},
+                headers={
+                    "x-ratelimit-remaining": "0",
+                    "x-ratelimit-reset": str(int(NOW.timestamp()) + 180),
+                    "x-ratelimit-resource": "core",
+                },
+            )
+
+        client_over = GitHubClient(
+            http_get=over_cap_get,
+            sleep=lambda s: (_ for _ in ()).throw(AssertionError("should not sleep")),
+            now=lambda: NOW,
+        )
+        client_over.get_json("https://api.github.com/repos/org/repo/issues/1")
+        with self.assertRaises(RateLimitError):
+            client_over.get_json("https://api.github.com/repos/org/repo/issues/2")
+        self.assertEqual(calls_over, 1)
+        self.assertTrue(client_over.stopped)
+
+        # Default GitHubClient max_requests is 300; request 301 is never sent
+        sent = 0
+
+        def count_get(url, **kw):
+            nonlocal sent
+            sent += 1
+            return FakeResponse(json_data={"ok": True})
+
+        default_client = GitHubClient(
+            http_get=count_get,
+            sleep=lambda s: None,
+            now=lambda: NOW,
+        )
+        self.assertEqual(default_client.max_requests, 300)
+        for i in range(300):
+            default_client.get_json(f"https://api.github.com/repos/org/repo/issues/{i + 1}")
+        with self.assertRaises(BudgetExhaustedError):
+            default_client.get_json("https://api.github.com/repos/org/repo/issues/301")
+        self.assertEqual(sent, 300)
+        self.assertEqual(default_client.requests_made, 300)
 
 
 if __name__ == "__main__":
