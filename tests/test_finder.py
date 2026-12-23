@@ -181,6 +181,7 @@ class TestImportAndEnv(unittest.TestCase):
             with self.subTest(env=sorted(env.keys())):
                 with (
                     mock.patch.dict(os.environ, env, clear=True),
+                    mock.patch("finder.time.sleep"),
                     mock.patch("finder.requests.get") as mock_get,
                     mock.patch("finder.requests.post") as mock_post,
                     contextlib.redirect_stderr(io.StringIO()),
