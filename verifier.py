@@ -48,6 +48,7 @@ POLICY_SCOPE_LIMITATION = (
     "Only CONTRIBUTING and README were inspected; linked or external policies "
     "require a human check."
 )
+CLAIM_FIRST_LIMITATION = "This project asks you to claim the issue before starting."
 
 _REPO_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
 _LINK_ENTRY_RE = re.compile(r"<([^>]+)>\s*;\s*([^,]+)")
@@ -175,6 +176,20 @@ def _to_utc_datetime(value: datetime | int | float) -> datetime:
     raise TypeError(f"now() must return datetime or float timestamp, got {type(value).__name__}")
 
 
+def _parse_http_date_timestamp(raw: str | None) -> float | None:
+    if not raw or not isinstance(raw, str):
+        return None
+    try:
+        dt = parsedate_to_datetime(raw.strip())
+    except (TypeError, ValueError):
+        return None
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.timestamp()
+
+
 def _parse_iso_utc(ts: Any) -> datetime | None:
     if not isinstance(ts, str) or not ts.strip():
         return None
@@ -224,7 +239,7 @@ class SearchPacer:
         self.min_interval: float = float(min_interval)
         self._monotonic: Callable[[], float] = monotonic or time.monotonic
         self._last_start: float | None = None
-        self.resource_reset_at: dict[str, float] = {}
+        self.resource_reset_mono: dict[str, float] = {}
 
     def wait_before_search(self, sleep: Callable[[float], Any]) -> float:
         now = float(self._monotonic())
@@ -264,12 +279,15 @@ class GitHubClient:
             if search_pacer is not None
             else SearchPacer(monotonic=monotonic)
         )
+        self._monotonic: Callable[[], float] = (
+            monotonic if monotonic is not None else self._search_pacer._monotonic
+        )
 
         self.requests_made: int = 0
         self.total_sleep_seconds: float = 0.0
         self.stopped: bool = False
         self.stop_reason: str | None = None
-        self._resource_reset_at: dict[str, float] = {}
+        self._resource_reset_mono: dict[str, float] = {}
 
     def __repr__(self) -> str:
         return (
@@ -308,32 +326,43 @@ class GitHubClient:
                 message = text
         return "rate limit" in message.lower()
 
-    def _compute_rate_limit_wait(self, resp: Any, rate_limit_retries: int) -> float:
+    def _compute_rate_limit_wait(
+        self,
+        resp: Any,
+        fallback_retries: int,
+    ) -> tuple[float, bool]:
+        """Return (wait_seconds, used_fallback) for a refused rate-limited response."""
         headers = getattr(resp, "headers", None)
+        date_ts = _parse_http_date_timestamp(_get_header(headers, "Date"))
+        ref_ts = date_ts if date_ts is not None else self._now_timestamp()
+
         retry_after = _get_header(headers, "Retry-After")
         if retry_after is not None:
             raw = retry_after.strip()
             try:
-                return max(0.0, float(raw))
+                return max(0.0, float(raw)), False
             except ValueError:
-                try:
-                    dt = parsedate_to_datetime(raw)
-                    if dt.tzinfo is None:
-                        dt = dt.replace(tzinfo=timezone.utc)
-                    return max(0.0, dt.timestamp() - self._now_timestamp())
-                except (TypeError, ValueError):
-                    pass
+                retry_ts = _parse_http_date_timestamp(raw)
+                if retry_ts is not None:
+                    wait = (retry_ts - ref_ts) + 1.0
+                    if wait < 1.0:
+                        return float(60 * (2 ** fallback_retries)), True
+                    return wait, False
 
         remaining = _get_header(headers, "x-ratelimit-remaining")
         reset_hdr = _get_header(headers, "x-ratelimit-reset")
         if remaining is not None and remaining.strip() == "0" and reset_hdr is not None:
             try:
                 reset_ts = float(reset_hdr.strip())
-                return max(0.0, reset_ts - self._now_timestamp())
             except ValueError:
                 pass
+            else:
+                wait = (reset_ts - ref_ts) + 1.0
+                if wait < 1.0:
+                    return float(60 * (2 ** fallback_retries)), True
+                return wait, False
 
-        return float(60 * (2 ** rate_limit_retries))
+        return float(60 * (2 ** fallback_retries)), True
 
     def _record_resource_reset(self, resp_headers: Any, default_resource: str) -> None:
         remaining = _get_header(resp_headers, "x-ratelimit-remaining")
@@ -346,30 +375,39 @@ class GitHubClient:
             reset_ts = float(reset_hdr.strip())
         except ValueError:
             return
+        date_ts = _parse_http_date_timestamp(_get_header(resp_headers, "Date"))
+        ref_ts = date_ts if date_ts is not None else self._now_timestamp()
+        wait = (reset_ts - ref_ts) + 1.0
+        if wait <= 0:
+            return
+        deadline_mono = float(self._monotonic()) + wait
+
         res_hdr = _get_header(resp_headers, "x-ratelimit-resource")
         resource = res_hdr.strip().lower() if res_hdr and res_hdr.strip() else default_resource
-        prev = self._resource_reset_at.get(resource, 0.0)
-        if reset_ts > prev:
-            self._resource_reset_at[resource] = reset_ts
+        prev = self._resource_reset_mono.get(resource, 0.0)
+        if deadline_mono > prev:
+            self._resource_reset_mono[resource] = deadline_mono
         if resource == "search":
-            pacer_prev = self._search_pacer.resource_reset_at.get(resource, 0.0)
-            if reset_ts > pacer_prev:
-                self._search_pacer.resource_reset_at[resource] = reset_ts
+            pacer_prev = self._search_pacer.resource_reset_mono.get(resource, 0.0)
+            if deadline_mono > pacer_prev:
+                self._search_pacer.resource_reset_mono[resource] = deadline_mono
 
     def _wait_for_resource_reset(self, resource: str) -> None:
-        reset_ts = self._resource_reset_at.get(resource)
+        deadline_mono = self._resource_reset_mono.get(resource)
         if resource == "search":
-            pacer_reset = self._search_pacer.resource_reset_at.get(resource)
-            if pacer_reset is not None and (reset_ts is None or pacer_reset > reset_ts):
-                reset_ts = pacer_reset
-        if reset_ts is None:
+            pacer_deadline = self._search_pacer.resource_reset_mono.get(resource)
+            if pacer_deadline is not None and (
+                deadline_mono is None or pacer_deadline > deadline_mono
+            ):
+                deadline_mono = pacer_deadline
+        if deadline_mono is None:
             return
 
-        wait = reset_ts - self._now_timestamp()
+        wait = deadline_mono - float(self._monotonic())
         if wait <= 0:
-            self._resource_reset_at.pop(resource, None)
+            self._resource_reset_mono.pop(resource, None)
             if resource == "search":
-                self._search_pacer.resource_reset_at.pop(resource, None)
+                self._search_pacer.resource_reset_mono.pop(resource, None)
             return
 
         if (
@@ -382,9 +420,9 @@ class GitHubClient:
 
         self._sleep(wait)
         self.total_sleep_seconds += wait
-        self._resource_reset_at.pop(resource, None)
+        self._resource_reset_mono.pop(resource, None)
         if resource == "search":
-            self._search_pacer.resource_reset_at.pop(resource, None)
+            self._search_pacer.resource_reset_mono.pop(resource, None)
 
     def _request_json_with_headers(
         self,
@@ -397,6 +435,7 @@ class GitHubClient:
         resource = _rate_limit_resource(url)
         transient_retries = 0
         rate_limit_retries = 0
+        fallback_retries = 0
 
         while True:
             if self.stopped:
@@ -471,7 +510,9 @@ class GitHubClient:
                     self.stopped = True
                     self.stop_reason = f"rate-limit retries exhausted (status {status})"
                     raise RateLimitError(self.stop_reason)
-                wait = self._compute_rate_limit_wait(resp, rate_limit_retries)
+                wait, used_fallback = self._compute_rate_limit_wait(
+                    resp, fallback_retries
+                )
                 if (
                     wait > MAX_SINGLE_SLEEP_SECONDS
                     or self.total_sleep_seconds + wait > MAX_TOTAL_SLEEP_SECONDS
@@ -486,6 +527,8 @@ class GitHubClient:
                 self._sleep(wait)
                 self.total_sleep_seconds += wait
                 rate_limit_retries += 1
+                if used_fallback:
+                    fallback_retries += 1
                 continue
 
             if status == 404:
@@ -578,19 +621,50 @@ class VerificationResult:
 # ─── Text sanitization & signal matchers ─────────────────────────────────────
 
 _FENCED_CODE_RE = re.compile(r"(```|~~~).*?(?:\1|\Z)", re.DOTALL)
-_INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
-_HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
-_QUOTE_LINE_RE = re.compile(r"(?m)^[ \t]*>.*$")
-_UNCHECKED_BOX_RE = re.compile(r"(?m)^[ \t]*[-*+][ \t]*\[[ \t]\].*$")
+_INLINE_CODE_RE = re.compile(r"`[^`\n]{1,500}`")
+_UNCHECKED_BOX_RE = re.compile(r"(?m)^[ \t]{0,16}[-*+][ \t]{0,16}\[[ \t]\][^\n]*$")
+
+
+def _strip_html_comments(text: str) -> str:
+    """Linear-time removal of closed <!-- ... --> HTML comments."""
+    if "<!--" not in text:
+        return text
+    out: list[str] = []
+    pos = 0
+    while True:
+        start = text.find("<!--", pos)
+        if start == -1:
+            out.append(text[pos:])
+            break
+        end = text.find("-->", start + 4)
+        if end == -1:
+            out.append(text[pos:])
+            break
+        out.append(text[pos:start])
+        out.append(" ")
+        pos = end + 3
+    return "".join(out)
+
+
+def _strip_quote_lines(text: str) -> str:
+    """Linear-time removal of Markdown blockquote lines."""
+    if ">" not in text:
+        return text
+    return "\n".join(
+        " " if line.lstrip(" \t").startswith(">") else line
+        for line in text.splitlines()
+    )
 
 
 def _strip_quotes_and_code(text: str) -> str:
     if not text:
         return ""
-    cleaned = _HTML_COMMENT_RE.sub(" ", text)
-    cleaned = _FENCED_CODE_RE.sub(" ", cleaned)
-    cleaned = _QUOTE_LINE_RE.sub(" ", cleaned)
-    cleaned = _INLINE_CODE_RE.sub(" ", cleaned)
+    cleaned = _strip_html_comments(text)
+    if "```" in cleaned or "~~~" in cleaned:
+        cleaned = _FENCED_CODE_RE.sub(" ", cleaned)
+    cleaned = _strip_quote_lines(cleaned)
+    if "`" in cleaned:
+        cleaned = _INLINE_CODE_RE.sub(" ", cleaned)
     return cleaned
 
 
@@ -608,7 +682,30 @@ _TRIAGE_TITLE_RE = re.compile(
     re.IGNORECASE,
 )
 _TRIAGE_BODY_RE = re.compile(
-    r"\b(?:needs discussion|needs design|design decision)\b",
+    r"(?:\b(?:needs discussion|needs design|design decision)\b"
+    r"|\bnot\s+(?:yet\s+)?ready\s+(?:for\s+(?:contributions?|development|implementation|prs?|pull\s+requests?)|to\s+be\s+worked\s+on)\b"
+    r"|\b(?:this\s+(?:issue|task|ticket)|issue)\s+(?:is\s+)?not\s+(?:yet\s+)?ready\s+for\s+work\b"
+    r"|\bhold\s+off\s+on\s+(?:starting|working\s+on\s+(?:this(?:\s+issue)?|it|the\s+issue)|implementing|opening\s+a\s+(?:pr|pull\s+request)|submitting\s+a\s+(?:pr|pull\s+request))\b"
+    r"|\b(?:do\s+not|don['’]t)\s+(?:"
+    r"start\s+(?:yet\b|until\b)"
+    r"|(?:(?:start|begin)\s+(?:working|implementing|work|on\s+(?:this(?:\s+issue)?|it))"
+    r"|work\s+on\s+(?:this(?:\s+issue)?|it)"
+    r"|(?:open|submit)\s+a\s+(?:pr|pull\s+request))\b[^.!?\n]{0,60}\b(?:yet|until)\b))",
+    re.IGNORECASE,
+)
+_TRIAGE_WAIT_BEFORE_RE = re.compile(
+    r"\bwait\s+(?:(?:for|until|on)\b[^.!?\n]{0,80}\s+)?before\s+"
+    r"(?:starting(?:\s+(?:work|working|to\s+work|on\s+(?:this(?:\s+issue)?|it)|this\s+issue|implementation|development))?(?=$|[.!?,;:])"
+    r"|starting\s+(?:work|working|to\s+work|on\s+(?:this(?:\s+issue)?|it)|this\s+issue|implementation|development)\b"
+    r"|working\s+on\s+(?:this(?:\s+(?:issue|task|bug|feature))?|it|the\s+issue|a\s+(?:fix|pr|pull\s+request))\b"
+    r"|implementing(?=$|[.!?,;:]|\s+(?:this|it|the\s+(?:feature|fix|change)|a\s+fix)\b)"
+    r"|opening\s+a\s+(?:pr|pull\s+request)\b"
+    r"|submitting\s+a\s+(?:pr|pull\s+request)\b)",
+    re.IGNORECASE,
+)
+_WAIT_NEGATION_RE = re.compile(
+    r"\b(?:no\s+need\s+to|don['’]t\s+(?:need|have)\s+to|do\s+not\s+(?:need|have)\s+to|"
+    r"not\s+(?:necessary|required)\s+to|we|they|it|server|worker|client|thread|process)\s+$",
     re.IGNORECASE,
 )
 
@@ -678,7 +775,7 @@ _STRONG_CLAIM_PATTERNS = (
         r"(?:a\s+)?(?:pr|pull\s+request|fix|patch)\b",
         re.IGNORECASE,
     ),
-    re.compile(r"^\s*/(?:take|assign)\b", re.IGNORECASE),
+    re.compile(r"^\s*/(?:take|assign|claim)\b", re.IGNORECASE),
 )
 
 _FIRST_PERSON_RE = re.compile(r"\b(?:i|i['’]m|i['’]d|i['’]ll|i['’]ve|me|myself)\b", re.IGNORECASE)
@@ -750,11 +847,11 @@ _WITHDRAWAL_PATTERNS = (
     ),
     re.compile(r"\bfeel\s+free\s+to\s+take\s+(?:this|it|over)\b", re.IGNORECASE),
     re.compile(r"\b(?:i['’]m\s+|i\s+am\s+)?not\s+working\s+on\s+(?:this|it|(?:a|the)\s+fix)\b", re.IGNORECASE),
-    re.compile(r"^\s*/unassign\b", re.IGNORECASE),
+    re.compile(r"^\s*/(?:unassign|unclaim)\b", re.IGNORECASE),
 )
 
 _CLAUSE_NEGATION_RE = re.compile(
-    r"\b(?:not|never|no\s+longer|don['’]t|do\s+not|won['’]t|will\s+not|cannot|can['’]t|unable\s+to|unassign)\b",
+    r"\b(?:not|never|no\s+longer|don['’]t|do\s+not|won['’]t|will\s+not|cannot|can['’]t|unable\s+to|unassign|unclaim)\b",
     re.IGNORECASE,
 )
 
@@ -872,8 +969,250 @@ def _has_reporter_may_own(body: str) -> bool:
 
 
 # Policy text matchers (purely data-driven regexes; never execute instructions)
-_MD_HEADING_RE = re.compile(r"^\s*#{1,6}\s+(.*)$")
-_MD_LIST_ITEM_RE = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+(.*)$")
+_MD_HEADING_RE = re.compile(r"^#{1,6}[ \t]+(.+)$")
+_MD_LIST_ITEM_RE = re.compile(r"^(?:[-*+]|\d{1,6}[.)])[ \t]+(.+)$")
+_MD_REF_LINK_DEF_RE = re.compile(r"(?m)^[ \t]{0,16}\[[^\]\n]{1,200}\]:[ \t]{0,16}\S[^\n]*$")
+_HTML_TAG_CANDIDATE_RE = re.compile(
+    r"^<(?:/?[A-Za-z][A-Za-z0-9:-]{0,63}(?:\s[^<>]{0,1000})?/?|https?://[^<>\s]{1,1000})>$",
+    re.DOTALL,
+)
+_INLINE_BACKTICK_UNWRAP_RE = re.compile(r"`([^`\n]{1,500})`")
+
+_MAX_LINK_LABEL_LEN = 512
+_MAX_LINK_TARGET_LEN = 1024
+_MAX_HTML_TAG_LEN = 1024
+
+_BEFORE_WORK = (
+    r"\bbefore\s+(?:you\s+)?(?:start(?:ing)?|begin(?:ning)?|work(?:ing)?|implement(?:ing)?|"
+    r"open(?:ing)?\s+a\s+(?:pr|pull\s+request)|submit(?:ting)?\s+a\s+(?:pr|pull\s+request))\b"
+)
+_CLAIM_FIRST_NEGATION_RE = re.compile(
+    r"\b(?:no\s+need\s+to|don['’]t\s+(?:need|have)\s+to|do\s+not\s+(?:need|have)\s+to|"
+    r"not\s+(?:necessary|required)\s+to|need\s+not|"
+    r"without\s+(?:needing\s+to\s+)?(?:claiming|being\s+assigned|waiting\s+(?:for|on)\s+(?:an?\s+)?assignment)|"
+    r"(?:do\s+not|don['’]t)\s+ask\s+to\s+be\s+assigned|"
+    r"we\s+(?:do\s+not|don['’]t)\s+assign)\b",
+    re.IGNORECASE,
+)
+_CLAIM_FIRST_PATTERNS = (
+    re.compile(
+        r"\b(?:comment|post|reply|type|write|use)\b[^.!?\n]{0,40}/(?:claim|take|assign)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        rf"(?:\bcomment\b[^.!?\n]{{0,50}}\bto\s+(?:claim|take|be\s+assigned)\b"
+        rf"|\b(?:leave\s+a\s+comment|post\s+a\s+comment|comment)\s+"
+        rf"(?:on\s+(?:this|the|an?)\s+issue|here|below)\b[^.!?\n]{{0,30}}{_BEFORE_WORK}"
+        rf"|\bcomment\s+{_BEFORE_WORK})",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        rf"\bclaim(?:\s+(?:the|an?|this)\s+issue|\s+it)?\b[^.!?\n]{{0,40}}{_BEFORE_WORK}",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\bonly\s+(?:the\s+)?(?:person|contributor|user|developer|one)s?\s+"
+        r"(?:who\s+(?:claimed|is\s+assigned|has\s+claimed)|assigned)\b[^.!?\n]{0,60}"
+        r"\b(?:open|submit|create|send|work\s+on)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        rf"\b(?:(?:be|get|are)\s+assigned|(?:for|on)\s+(?:an?\s+)?assignment)\b[^.!?\n]{{0,50}}{_BEFORE_WORK}",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:wait\s+(?:until\s+you\s+are\s+assigned|to\s+be\s+assigned|for\s+(?:an?\s+)?assignment)"
+        r"|(?:please\s+|must\s+)?(?:ask|request)\s+to\s+be\s+assigned)\b",
+        re.IGNORECASE,
+    ),
+)
+
+
+def _strip_markdown_links(text: str) -> str:
+    """Linear-time removal of Markdown link/image targets while keeping visible labels."""
+    if "[" not in text:
+        return text
+    out: list[str] = []
+    n = len(text)
+    pos = 0
+    next_rb = -2
+    next_rp = -2
+    next_lb = -2
+
+    while pos < n:
+        if next_lb < pos:
+            next_lb = text.find("[", pos)
+        if next_lb == -1:
+            out.append(text[pos:])
+            break
+        lb = next_lb
+
+        if next_rb <= lb:
+            next_rb = text.find("]", lb + 1)
+        if next_rb == -1:
+            out.append(text[pos:])
+            break
+
+        # If another '[' comes before ']', advance directly to it so we never rescan.
+        inner_lb = text.find("[", lb + 1, min(next_rb, lb + 1 + _MAX_LINK_LABEL_LEN))
+        if inner_lb != -1:
+            out.append(text[pos:inner_lb])
+            pos = inner_lb
+            next_lb = inner_lb
+            continue
+
+        rb = next_rb
+        label_len = rb - lb - 1
+        if label_len > _MAX_LINK_LABEL_LEN or "\n" in text[lb + 1 : rb]:
+            out.append(text[pos : lb + 1])
+            pos = lb + 1
+            continue
+
+        # Handle optional leading '!' for Markdown images
+        emit_end = lb - 1 if (lb > pos and text[lb - 1] == "!") else lb
+
+        if rb + 1 < n and text[rb + 1] == "(":
+            open_p = rb + 1
+            if next_rp != -1 and next_rp <= open_p:
+                next_rp = text.find(")", open_p + 1)
+            if next_rp == -1:
+                out.append(text[pos : rb + 1])
+                pos = rb + 1
+                continue
+
+            close_p = next_rp
+            if close_p - open_p <= _MAX_LINK_TARGET_LEN and "\n" not in text[open_p + 1 : close_p]:
+                inner_lp = text.find("(", open_p + 1, close_p)
+                if inner_lp == -1:
+                    out.append(text[pos:emit_end])
+                    out.append(text[lb + 1 : rb])
+                    pos = close_p + 1
+                    continue
+                # Support one balanced (...) pair inside URL (e.g. Wikipedia links)
+                if text.find("(", inner_lp + 1, close_p) == -1:
+                    limit = min(n, open_p + _MAX_LINK_TARGET_LEN + 1)
+                    close_p2 = text.find(")", close_p + 1, limit)
+                    if (
+                        close_p2 != -1
+                        and "\n" not in text[close_p + 1 : close_p2]
+                        and "(" not in text[close_p + 1 : close_p2]
+                    ):
+                        out.append(text[pos:emit_end])
+                        out.append(text[lb + 1 : rb])
+                        pos = close_p2 + 1
+                        continue
+
+            out.append(text[pos : rb + 1])
+            pos = rb + 1
+            continue
+
+        if rb + 1 < n and text[rb + 1] == "[":
+            ref_open = rb + 1
+            ref_close = text.find("]", ref_open + 1, min(n, ref_open + 1 + _MAX_LINK_LABEL_LEN))
+            if (
+                ref_close != -1
+                and "\n" not in text[ref_open + 1 : ref_close]
+                and "[" not in text[ref_open + 1 : ref_close]
+            ):
+                out.append(text[pos:emit_end])
+                out.append(text[lb + 1 : rb])
+                pos = ref_close + 1
+                continue
+
+        out.append(text[pos : rb + 1])
+        pos = rb + 1
+
+    return "".join(out)
+
+
+def _strip_html_and_autolinks(text: str) -> str:
+    """Linear-time removal of HTML tags and <http(s)://...> autolinks."""
+    if "<" not in text:
+        return text
+    out: list[str] = []
+    n = len(text)
+    pos = 0
+    next_lt = -2
+    next_gt = -2
+
+    while pos < n:
+        if next_lt < pos:
+            next_lt = text.find("<", pos)
+        if next_lt == -1:
+            out.append(text[pos:])
+            break
+        lt = next_lt
+
+        if next_gt <= lt:
+            next_gt = text.find(">", lt + 1)
+        if next_gt == -1:
+            out.append(text[pos:])
+            break
+
+        # Advance past any nested '<' before next_gt in O(1) amortized time
+        after_lt = text.find("<", lt + 1)
+        if after_lt != -1 and after_lt < next_gt:
+            out.append(text[pos:after_lt])
+            pos = after_lt
+            next_lt = after_lt
+            continue
+
+        next_lt = after_lt
+        if next_gt - lt <= _MAX_HTML_TAG_LEN:
+            candidate = text[lt : next_gt + 1]
+            if _HTML_TAG_CANDIDATE_RE.match(candidate) is not None:
+                out.append(text[pos:lt])
+                out.append(" ")
+                pos = next_gt + 1
+                continue
+
+        out.append(text[pos : lt + 1])
+        pos = lt + 1
+
+    return "".join(out)
+
+
+def _strip_markdown_links_and_html(text: str) -> str:
+    cleaned = _MD_REF_LINK_DEF_RE.sub(" ", text) if "]:" in text else text
+    cleaned = _strip_markdown_links(cleaned)
+    cleaned = _strip_html_and_autolinks(cleaned)
+    return cleaned
+
+
+def _asks_to_claim_before_starting(text: str) -> bool:
+    if not text:
+        return False
+    cleaned = _strip_html_comments(text)
+    if "```" in cleaned or "~~~" in cleaned:
+        cleaned = _FENCED_CODE_RE.sub(" ", cleaned)
+    cleaned = _strip_quote_lines(cleaned)
+    cleaned = _strip_markdown_links_and_html(cleaned)
+    if "`" in cleaned:
+        cleaned = _INLINE_BACKTICK_UNWRAP_RE.sub(r"\1", cleaned)
+    for sentence, _ in _split_policy_sentences(cleaned, already_sanitized=True):
+        if _CLAIM_FIRST_NEGATION_RE.search(sentence) is not None:
+            continue
+        if any(pat.search(sentence) is not None for pat in _CLAIM_FIRST_PATTERNS):
+            return True
+    return False
+
+
+def _has_triage_body_signal(body_clean: str) -> bool:
+    if not body_clean:
+        return False
+    if _TRIAGE_BODY_RE.search(body_clean) is not None:
+        return True
+    for sentence in _split_comment_sentences(body_clean):
+        match = _TRIAGE_WAIT_BEFORE_RE.search(sentence)
+        if match is None:
+            continue
+        prefix = sentence[max(0, match.start() - 60) : match.start()]
+        if _WAIT_NEGATION_RE.search(prefix) is not None:
+            continue
+        if _asks_to_claim_before_starting(sentence):
+            continue
+        return True
+    return False
 
 _AI_TERM_RE = re.compile(
     r"\b(?:ai|a\.i\.|llm|llms|large\s+language\s+models?|generative\s+ai|gen\s*ai|"
@@ -885,15 +1224,22 @@ _CONTRIB_TERM_RE = re.compile(
     r"\b(?:contributions?|pull\s+requests?|prs?|patches?|code|submissions?|commits?|issues?|content|changes|work)\b",
     re.IGNORECASE,
 )
-_BAN_RE = re.compile(
+_EXPLICIT_BAN_RE = re.compile(
     r"(?:\b(?:do\s+not|don['’]t|must\s+not|cannot|can['’]t|will\s+not|won['’]t|may\s+not|never)\s+"
     r"(?:accept|allow|permit|merge|submit|open|use|post|send|contain|include|"
     r"be\s+(?:written|generated|created|authored|produced|submitted|opened|merged|accepted))\b"
     r"|\b(?:not\s+accepted|not\s+allowed|not\s+permitted|not\s+welcome|"
     r"strictly\s+prohibited|prohibited|banned|forbidden|disallowed|rejected|"
     r"automatically\s+closed|will\s+be\s+closed)\b"
-    r"|\bno\s+(?:ai|a\.i\.|llm|llms|generative\s+ai|ai[- ]generated|ai[- ]assisted|ai[- ]written|llm[- ]generated)\b"
+    r"|\bno\s+(?:ai|a\.i\.|llm|llms|large\s+language\s+models?|generative\s+ai|gen\s*ai|"
+    r"ai[- ]generated|ai[- ]assisted|ai[- ]written|llm[- ]generated|chatgpt|copilot|claude|"
+    r"coding\s+agents?|ai\s+tools?|ai\s+agents?)"
+    r"(?:\s+\w+){0,3}\s+(?:(?:is|are)\s+)?(?:allowed|permitted|accepted|welcome)\b"
     r"|\b(?:ban|bans|banning|forbid|forbids|prohibit|prohibits|reject|rejects)\b)",
+    re.IGNORECASE,
+)
+_BARE_NO_AI_RE = re.compile(
+    r"\bno\s+(?:ai|a\.i\.|llm|llms|generative\s+ai|ai[- ]generated|ai[- ]assisted|ai[- ]written|llm[- ]generated)\b",
     re.IGNORECASE,
 )
 _NEGATED_BAN_RE = re.compile(
@@ -907,8 +1253,27 @@ _CONDITION_RE = re.compile(
     r"drive[- ]by|blindly|verbatim|copy[- ]pasted|disclose|disclosure)\b",
     re.IGNORECASE,
 )
-_DISCLOSURE_RE = re.compile(
-    r"\b(?:disclose|disclosed|disclosure|declare|declared|declaration|indicate|mention|state|note|label|tag)\b",
+_DISCLOSURE_EXPLICIT_RE = re.compile(
+    r"\b(?:disclos(?:e|ed|ing|ure)|declar(?:e|ed|ing|ation))\b",
+    re.IGNORECASE,
+)
+_DISCLOSURE_REQUIREMENT_RE = re.compile(
+    r"(?:^\s*(?:disclose|declare)\b"
+    r"|\b(?:please|must|should|need\s+to|needs\s+to|required|require[sd]?|requiring|"
+    r"expected\s+to|remember\s+to|be\s+sure\s+to|make\s+sure\s+to|ask\s+that)\b)",
+    re.IGNORECASE,
+)
+_DISCLOSURE_OBLIGATION_RE = re.compile(
+    r"\b(?:must|should|please|required\s+to)\s+(?:indicate|mention|state|note|label|tag)\b",
+    re.IGNORECASE,
+)
+_DISCLOSURE_AI_USAGE_RE = re.compile(
+    r"\b(?:ai[- ](?:generated|assisted|written|created|authored|produced)|"
+    r"llm[- ](?:generated|assisted|written)|use|used|using|usage|assistance|assisted|generated)\b",
+    re.IGNORECASE,
+)
+_DISCLOSURE_CONTRIB_NOUN_RE = re.compile(
+    r"\b(?:contributions?|pull\s+requests?|prs?|patches?|commits?|submissions?|code)\b",
     re.IGNORECASE,
 )
 _DISCOURAGE_RE = re.compile(
@@ -926,11 +1291,18 @@ _NEGATED_DISCOURAGE_RE = re.compile(
 _OPT_QUAL = (
     r"(?:(?:entirely|fully|solely|purely|exclusively|wholly|"
     r"unreviewed|untested|unverified|undisclosed|low[- ]quality|"
-    r"slop|spam|drive[- ]by|blindly|verbatim|copy[- ]pasted)\s+)*"
+    r"slop|spam|drive[- ]by|blindly|verbatim|copy[- ]pasted)\s+){0,4}"
 )
 _AI_MADE_ADJ = r"(?:ai|a\.i\.|llm|llms|generative\s+ai)[- ](?:generated|assisted|written|created|authored|produced)"
 _AI_NOUN = r"(?:ai|a\.i\.|llm|llms|large\s+language\s+models?|generative\s+ai|gen\s*ai|chatgpt|copilot|claude|coding\s+agents?|ai\s+tools?|ai\s+agents?)"
 _WORK_NOUN = r"(?:contributions?|pull\s+requests?|prs?|patches?|code|submissions?|commits?|issues?|work|changes|content)"
+_DISCOURAGE_AI_USE_RE = re.compile(
+    rf"\bavoid\s+using\s+(?:an?\s+)?{_AI_NOUN}\s+"
+    rf"(?:to\s+(?:write|generate|create|author|produce|submit|open)"
+    rf"|for\s+(?:{_WORK_NOUN}|writing|generating)"
+    rf"|in\s+{_WORK_NOUN})\b",
+    re.IGNORECASE,
+)
 _GENERATED_BY_AI = (
     rf"(?:that\s+(?:are|were)\s+)?{_OPT_QUAL}"
     rf"(?:generated|written|created|authored|produced|made)\s+{_OPT_QUAL}"
@@ -983,13 +1355,22 @@ _DIRECT_AI_CONTRIB_BAN_PATTERNS = (
 )
 
 
-def _split_policy_sentences(text: str) -> list[tuple[str, bool]]:
+def _split_policy_sentences(
+    text: str,
+    *,
+    already_sanitized: bool = False,
+) -> list[tuple[str, bool]]:
     """Join wrapped lines within paragraphs/list items, then split into sentences.
 
     Returns (sentence, is_short_heading_or_list_item) pairs.
     """
-    cleaned = _HTML_COMMENT_RE.sub(" ", text)
-    cleaned = _FENCED_CODE_RE.sub(" ", cleaned)
+    if already_sanitized:
+        cleaned = text
+    else:
+        cleaned = _strip_html_comments(text)
+        if "```" in cleaned or "~~~" in cleaned:
+            cleaned = _FENCED_CODE_RE.sub(" ", cleaned)
+        cleaned = _strip_markdown_links_and_html(cleaned)
 
     blocks: list[tuple[str, bool]] = []
     current: list[str] = []
@@ -1008,18 +1389,20 @@ def _split_policy_sentences(text: str) -> list[tuple[str, bool]]:
             _flush()
             continue
 
-        heading_m = _MD_HEADING_RE.match(raw_line)
-        if heading_m is not None:
-            _flush()
-            blocks.append((heading_m.group(1).strip(), True))
-            continue
+        if stripped[0] == "#":
+            heading_m = _MD_HEADING_RE.match(stripped)
+            if heading_m is not None:
+                _flush()
+                blocks.append((heading_m.group(1).strip(), True))
+                continue
 
-        list_m = _MD_LIST_ITEM_RE.match(raw_line)
-        if list_m is not None:
-            _flush()
-            current_is_list = True
-            current.append(list_m.group(1).strip())
-            continue
+        if stripped[0] in "-*+" or stripped[0].isdigit():
+            list_m = _MD_LIST_ITEM_RE.match(stripped)
+            if list_m is not None:
+                _flush()
+                current_is_list = True
+                current.append(list_m.group(1).strip())
+                continue
 
         current.append(stripped)
 
@@ -1033,6 +1416,22 @@ def _split_policy_sentences(text: str) -> list[tuple[str, bool]]:
                 is_short_item = is_heading_or_list and len(s.split()) <= 6
                 sentences.append((s, is_short_item))
     return sentences
+
+
+def _is_ai_disclosure_sentence(sentence: str) -> bool:
+    if _DISCLOSURE_CONTRIB_NOUN_RE.search(sentence) is None:
+        return False
+    if (
+        _DISCLOSURE_EXPLICIT_RE.search(sentence) is not None
+        and _DISCLOSURE_REQUIREMENT_RE.search(sentence) is not None
+    ):
+        return True
+    if (
+        _DISCLOSURE_OBLIGATION_RE.search(sentence) is not None
+        and _DISCLOSURE_AI_USAGE_RE.search(sentence) is not None
+    ):
+        return True
+    return False
 
 
 def _analyze_policy_text(
@@ -1050,7 +1449,12 @@ def _analyze_policy_text(
         if not _AI_TERM_RE.search(sentence):
             continue
 
-        has_ban = _BAN_RE.search(sentence) is not None and _NEGATED_BAN_RE.search(sentence) is None
+        has_explicit_ban = (
+            _EXPLICIT_BAN_RE.search(sentence) is not None
+            and _NEGATED_BAN_RE.search(sentence) is None
+        )
+        has_bare_no_ai = _BARE_NO_AI_RE.search(sentence) is not None
+        has_ban = has_explicit_ban or has_bare_no_ai
         is_direct_ban = any(
             pat.search(sentence) is not None for pat in _DIRECT_AI_CONTRIB_BAN_PATTERNS
         )
@@ -1063,15 +1467,22 @@ def _analyze_policy_text(
                 has_conflict = True
         elif (
             _CONTRIB_TERM_RE.search(sentence)
-            and _DISCOURAGE_RE.search(sentence)
+            and (
+                _DISCOURAGE_RE.search(sentence) is not None
+                or _DISCOURAGE_AI_USE_RE.search(sentence) is not None
+            )
             and not _NEGATED_DISCOURAGE_RE.search(sentence)
         ):
             has_restriction = True
-        elif is_contributing and has_ban and (
-            _CONTRIB_TERM_RE.search(sentence) is not None or is_short_heading_or_list
+        elif is_contributing and (
+            has_explicit_ban
+            or (
+                has_bare_no_ai
+                and (_CONTRIB_TERM_RE.search(sentence) is not None or is_short_heading_or_list)
+            )
         ):
             has_restriction = True
-        elif not has_ban and _CONTRIB_TERM_RE.search(sentence) and _DISCLOSURE_RE.search(sentence):
+        elif not has_ban and _is_ai_disclosure_sentence(sentence):
             has_disclosure = True
 
     return has_conflict, has_restriction, has_disclosure
@@ -1199,6 +1610,8 @@ class Verifier:
             if issue_reasons:
                 reasons.extend(issue_reasons)
                 _add_url(issue_html_url)
+            if _asks_to_claim_before_starting(str(issue_data.get("body") or "")):
+                limitations.append(CLAIM_FIRST_LIMITATION)
 
             if _has_blocker():
                 return _build_result()
@@ -1351,7 +1764,7 @@ class Verifier:
         if (
             any(_TRIAGE_LABEL_RE.search(lbl) for lbl in norm_labels)
             or _TRIAGE_TITLE_RE.search(title) is not None
-            or _TRIAGE_BODY_RE.search(body_clean) is not None
+            or _has_triage_body_signal(body_clean)
         ):
             reasons.append("needs_triage_or_design")
 
@@ -1652,6 +2065,8 @@ class Verifier:
                 limitations.append(
                     f"{file_key.upper()} mentions AI disclosure requirements; review before submitting."
                 )
+            if file_key == "contributing" and _asks_to_claim_before_starting(text):
+                limitations.append(CLAIM_FIRST_LIMITATION)
 
         outcome = _PolicyOutcome(
             reasons=_dedupe(reasons),

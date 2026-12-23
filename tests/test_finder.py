@@ -1491,6 +1491,58 @@ class TestSelectionOutputAndDryRun(unittest.TestCase):
             finder.main(["--dry-run"])
         self.assertEqual(captured_max_requests, [77])
 
+        # 6. main() shares one SearchPacer instance between discovery and verification clients
+        seen_pacers: list = []
+
+        def spy_collect(client=None, search_pacer=None):
+            seen_pacers.append(client._search_pacer)
+            return disc
+
+        def spy_select_pacer(candidates, verifier, settings):
+            seen_pacers.append(verifier.client._search_pacer)
+            return sel_early
+
+        with (
+            mock.patch.dict(os.environ, {"GITHUB_TOKEN": "gt"}, clear=True),
+            mock.patch("finder.collect_issues", side_effect=spy_collect),
+            mock.patch("finder.select_issues", side_effect=spy_select_pacer),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            finder.main(["--dry-run"])
+        self.assertEqual(len(seen_pacers), 2)
+        self.assertIs(seen_pacers[0], seen_pacers[1])
+
+        # 7. Discovery stopped_early alone (zero failures) makes scan_state == "partial"
+        disc_stopped_clean = finder.DiscoveryResult(
+            candidates=[cands[0]],
+            searches_planned=2,
+            searches_failed=0,
+            repos_failed=0,
+            stopped_early=True,
+            searches_succeeded=1,
+            searches_incomplete=0,
+            items_failed=0,
+        )
+        self.assertEqual(disc_stopped_clean.scan_state, "partial")
+
+        # Also exercise through collect_issues when client hits budget before 2nd search with 0 failures
+        one_req_client = GitHubClient(
+            max_requests=1,
+            http_get=lambda url, **kw: _make_response(json_data={"items": []}),
+            sleep=lambda s: None,
+        )
+        with (
+            mock.patch.object(finder, "LANGUAGES", ["python"]),
+            mock.patch.object(finder, "SEARCH_LABELS", ["good first issue", "help wanted"]),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            budget_stop_disc = finder.collect_issues(client=one_req_client)
+        self.assertEqual(budget_stop_disc.searches_failed, 0)
+        self.assertEqual(budget_stop_disc.repos_failed, 0)
+        self.assertEqual(budget_stop_disc.items_failed, 0)
+        self.assertTrue(budget_stop_disc.stopped_early)
+        self.assertEqual(budget_stop_disc.scan_state, "partial")
+
 
 if __name__ == "__main__":
     unittest.main()

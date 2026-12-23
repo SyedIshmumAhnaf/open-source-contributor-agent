@@ -5,6 +5,8 @@ from __future__ import annotations
 import base64
 from dataclasses import FrozenInstanceError
 from datetime import datetime, timedelta, timezone
+from email.utils import format_datetime
+import time
 import unittest
 
 import requests
@@ -515,7 +517,7 @@ class TestGitHubClient(unittest.TestCase):
             now=lambda: NOW,
         )
         self.assertEqual(client2.get_json("https://api.github.com/repos/org/repo/issues/1"), {"ok": 2})
-        self.assertEqual(sleeps2, [25.0])
+        self.assertEqual(sleeps2, [26.0])
         self.assertEqual(client2.requests_made, 2)
 
         # 403 with "rate limit" in message and no headers -> 60s then 120s
@@ -1579,10 +1581,10 @@ class TestVerifier(unittest.TestCase):
         # Search is a different resource -> not blocked by core's remaining=0
         client.get_json("https://api.github.com/search/issues", params={"q": "x"})
         self.assertEqual(sleeps, [])
-        # Next core request waits 20s BEFORE sending
+        # Next core request waits 20 + 1 = 21s BEFORE sending
         client.get_json("https://api.github.com/repos/org/repo/issues/2")
-        self.assertEqual(sleeps, [20.0])
-        self.assertEqual(client.total_sleep_seconds, 20.0)
+        self.assertEqual(sleeps, [21.0])
+        self.assertEqual(client.total_sleep_seconds, 21.0)
 
         # Proactive wait exceeding 120s stops the client without sending the next request
         calls_over = 0
@@ -1631,6 +1633,316 @@ class TestVerifier(unittest.TestCase):
             default_client.get_json("https://api.github.com/repos/org/repo/issues/301")
         self.assertEqual(sent, 300)
         self.assertEqual(default_client.requests_made, 300)
+
+    def test_clock_skew_ahead_by_0_5_30_90_seconds_with_and_without_date_header(self):
+        # Simulate GitHub enforcing rate-limit reset at server_t0 + 20s while local clock
+        # is ahead by 0, 5, 30, or 90 seconds, both with and without a Date header.
+        for skew_secs in (0, 5, 30, 90):
+            for include_date in (True, False):
+                with self.subTest(skew=skew_secs, include_date=include_date):
+                    server_now = [int(NOW.timestamp())]
+                    mono = [0.0]
+                    reset_at = server_now[0] + 20
+
+                    def fake_sleep(seconds: float) -> None:
+                        server_now[0] += seconds
+                        mono[0] += seconds
+
+                    def fake_get(url, **kwargs):
+                        if server_now[0] < reset_at:
+                            headers = {
+                                "x-ratelimit-remaining": "0",
+                                "x-ratelimit-reset": str(reset_at),
+                                "x-ratelimit-resource": "core",
+                            }
+                            if include_date:
+                                dt = datetime.fromtimestamp(server_now[0], tz=timezone.utc)
+                                headers["Date"] = format_datetime(dt, usegmt=True)
+                            return FakeResponse(status_code=403, headers=headers)
+                        return FakeResponse(status_code=200, json_data={"ok": True})
+
+                    client = GitHubClient(
+                        http_get=fake_get,
+                        sleep=fake_sleep,
+                        now=lambda: server_now[0] + skew_secs,
+                        monotonic=lambda: mono[0],
+                    )
+                    data = client.get_json("https://api.github.com/repos/org/repo/issues/1")
+                    self.assertEqual(data, {"ok": True})
+                    self.assertFalse(client.stopped)
+                    self.assertGreaterEqual(server_now[0], reset_at)
+
+                    # Also verify proactive remaining=0 on a 200 response followed by a 2nd request
+                    server_now2 = [int(NOW.timestamp())]
+                    mono2 = [0.0]
+                    reset_at2 = server_now2[0] + 20
+                    first_done = [False]
+
+                    def fake_sleep2(seconds: float) -> None:
+                        server_now2[0] += seconds
+                        mono2[0] += seconds
+
+                    def fake_get2(url, **kwargs):
+                        headers = {
+                            "x-ratelimit-remaining": "0",
+                            "x-ratelimit-reset": str(reset_at2),
+                            "x-ratelimit-resource": "core",
+                        }
+                        if include_date:
+                            dt = datetime.fromtimestamp(server_now2[0], tz=timezone.utc)
+                            headers["Date"] = format_datetime(dt, usegmt=True)
+                        if not first_done[0]:
+                            first_done[0] = True
+                            return FakeResponse(status_code=200, json_data={"first": True}, headers=headers)
+                        if server_now2[0] < reset_at2:
+                            return FakeResponse(status_code=403, headers=headers)
+                        return FakeResponse(status_code=200, json_data={"second": True})
+
+                    client2 = GitHubClient(
+                        http_get=fake_get2,
+                        sleep=fake_sleep2,
+                        now=lambda: server_now2[0] + skew_secs,
+                        monotonic=lambda: mono2[0],
+                    )
+                    self.assertEqual(
+                        client2.get_json("https://api.github.com/repos/org/repo/issues/1"),
+                        {"first": True},
+                    )
+                    self.assertEqual(
+                        client2.get_json("https://api.github.com/repos/org/repo/issues/2"),
+                        {"second": True},
+                    )
+                    self.assertFalse(client2.stopped)
+                    self.assertGreaterEqual(server_now2[0], reset_at2)
+
+    def test_policy_avoid_using_ai_disclosure_specificity_and_six_word_limit(self):
+        # "Please avoid using AI to write pull requests." is policy_restriction in both files
+        for kind in ("contributing", "readme"):
+            with self.subTest(avoid_ai=kind):
+                kwargs = (
+                    {"contributing": "Please avoid using AI to write pull requests.", "readme": "Overview."}
+                    if kind == "contributing"
+                    else {"contributing": "Welcome.", "readme": "Please avoid using AI to write pull requests."}
+                )
+                stub = StubGitHub(**kwargs)
+                res = Verifier(stub.make_client()).verify_issue("org/repo", 42)
+                self.assertEqual(res.status, "uncertain")
+                self.assertEqual(res.reasons, ("policy_restriction",))
+
+        # "Avoid using" without an AI term as its object is NOT policy_restriction
+        for text in (
+            "Avoid using tabs when contributing to this AI project.",
+            "Avoid using global state in AI code.",
+        ):
+            with self.subTest(avoid_non_ai=text):
+                stub = StubGitHub(contributing=text, readme=text)
+                res = Verifier(stub.make_client()).verify_issue("org/repo", 42)
+                self.assertEqual(res.status, "eligible")
+                self.assertEqual(res.reasons, ())
+
+        # README describing an AI product using "state", "label", or "note" does NOT get disclosure note
+        product_readmes = (
+            "This AI framework manages workflow state and code generation.",
+            "Note that our LLM agent labels GitHub issues automatically.",
+            "Our AI assistant helps label issues and track state in code reviews.",
+        )
+        for text in product_readmes:
+            with self.subTest(readme_no_disclosure=text):
+                stub = StubGitHub(contributing="Contributions are welcome.", readme=text)
+                res = Verifier(stub.make_client()).verify_issue("org/repo", 42)
+                self.assertEqual(res.status, "eligible")
+                self.assertFalse(any("disclosure" in lim.lower() for lim in res.limitations))
+
+        # README explicitly requesting disclosure for AI-made contributions DOES get disclosure note
+        stub_disc = StubGitHub(
+            contributing="Contributions are welcome.",
+            readme="Please disclose any AI-assisted code in your pull request description.",
+        )
+        res_disc = Verifier(stub_disc.make_client()).verify_issue("org/repo", 42)
+        self.assertEqual(res_disc.status, "eligible")
+        self.assertTrue(any("disclosure" in lim.lower() for lim in res_disc.limitations))
+
+        # Explicit ban in CONTRIBUTING is policy_restriction regardless of length
+        for explicit_ban in (
+            "- Strictly no AI tools allowed here",
+            "## Strictly no AI tools allowed here",
+            "- Strictly no AI tools are allowed here",
+            "## Strictly no AI tools are allowed here",
+            "Strictly no AI tools are allowed here in this repository.",
+        ):
+            with self.subTest(explicit_ban=explicit_ban):
+                stub_eb = StubGitHub(contributing=explicit_ban)
+                res_eb = Verifier(stub_eb.make_client()).verify_issue("org/repo", 42)
+                self.assertEqual(res_eb.status, "uncertain")
+                self.assertEqual(res_eb.reasons, ("policy_restriction",))
+
+        # 6-word limit applies only to bare phrases like "No AI" / "No LLMs"
+        for bare_short in ("- No AI", "## No LLMs", "- Strictly no AI here"):
+            with self.subTest(bare_short=bare_short):
+                stub_bs = StubGitHub(contributing=bare_short)
+                res_bs = Verifier(stub_bs.make_client()).verify_issue("org/repo", 42)
+                self.assertEqual(res_bs.status, "uncertain")
+                self.assertEqual(res_bs.reasons, ("policy_restriction",))
+
+        for bare_long in (
+            "- We use git history with no LLM",
+            "## Deterministic analysis from graph with no LLM",
+        ):
+            with self.subTest(bare_long=bare_long):
+                stub_bl = StubGitHub(contributing=bare_long)
+                res_bl = Verifier(stub_bl.make_client()).verify_issue("org/repo", 42)
+                self.assertEqual(res_bl.status, "eligible")
+                self.assertEqual(res_bl.reasons, ())
+
+    def test_slash_claim_and_unclaim_bot_commands(self):
+        # /claim within 30 days -> active_claim (blocked)
+        stub_claim = StubGitHub(
+            issue=_issue_payload(comments=1),
+            timeline_pages=[_comment_event(login="alice", body="/claim", days_ago=2)],
+        )
+        res_claim = Verifier(stub_claim.make_client()).verify_issue("org/repo", 42)
+        self.assertEqual(res_claim.status, "blocked")
+        self.assertEqual(res_claim.reasons, ("active_claim",))
+
+        # /claim followed by /unclaim from same user -> cancelled (eligible)
+        stub_unclaim = StubGitHub(
+            issue=_issue_payload(comments=2),
+            timeline_pages=[
+                _comment_event(login="alice", body="/claim", days_ago=3),
+                _comment_event(login="alice", body="/unclaim", days_ago=1),
+            ],
+        )
+        res_unclaim = Verifier(stub_unclaim.make_client()).verify_issue("org/repo", 42)
+        self.assertEqual(res_unclaim.status, "eligible")
+        self.assertEqual(res_unclaim.reasons, ())
+
+    def test_not_ready_and_wait_before_starting_notices_mark_needs_triage(self):
+        for body in (
+            "This issue is not ready for contributions yet.",
+            "This issue is not ready for development.",
+            "Not yet ready for implementation.",
+            "Please wait for maintainer approval before starting.",
+            "Please wait before starting.",
+            "Wait until the RFC is merged before opening a PR.",
+        ):
+            with self.subTest(not_ready=body):
+                stub = StubGitHub(issue=_issue_payload(body=body))
+                res = Verifier(stub.make_client()).verify_issue("org/repo", 42)
+                self.assertEqual(res.status, "uncertain")
+                self.assertIn("needs_triage_or_design", res.reasons)
+
+        # Ordinary repro steps, software descriptions, or negated waits do not trigger needs_triage_or_design
+        for body in (
+            "Wait 5 seconds before starting the server to reproduce the timeout.",
+            "No need to wait before starting.",
+            "This issue is ready for contributions.",
+            "The server is not ready for work when it boots",
+            "Don't start the server until the port is free",
+            "We wait for the lock before working on the queue",
+        ):
+            with self.subTest(ready=body):
+                stub = StubGitHub(issue=_issue_payload(body=body))
+                res = Verifier(stub.make_client()).verify_issue("org/repo", 42)
+                self.assertEqual(res.status, "eligible")
+                self.assertEqual(res.reasons, ())
+
+    def test_claim_first_projects_add_limitation_without_changing_status(self):
+        expected_lim = "This project asks you to claim the issue before starting."
+        positive_examples = (
+            "Comment `/claim` on an issue to take it",
+            "Please comment to claim before starting",
+            "Only the person who claimed it should open a PR for that issue.",
+            "Please wait to be assigned before starting.",
+            "Leave a comment on the issue before you start working",
+        )
+        for text in positive_examples:
+            with self.subTest(contributing=text):
+                stub = StubGitHub(contributing=text)
+                res = Verifier(stub.make_client()).verify_issue("org/repo", 42)
+                self.assertEqual(res.status, "eligible")
+                self.assertEqual(res.reasons, ())
+                self.assertIn(expected_lim, res.limitations)
+
+            with self.subTest(issue_body=text):
+                stub = StubGitHub(issue=_issue_payload(body=text))
+                res = Verifier(stub.make_client()).verify_issue("org/repo", 42)
+                self.assertEqual(res.status, "eligible")
+                self.assertEqual(res.reasons, ())
+                self.assertIn(expected_lim, res.limitations)
+
+        # Negated assignment guidance and code-comment instructions must NOT add the limitation
+        for text in (
+            "No need to wait on an assignment",
+            "Add a comment to the code before opening a PR",
+        ):
+            for location in ("contributing", "issue_body"):
+                with self.subTest(non_claim_first=text, location=location):
+                    if location == "contributing":
+                        stub = StubGitHub(contributing=text)
+                    else:
+                        stub = StubGitHub(issue=_issue_payload(body=text))
+                    res = Verifier(stub.make_client()).verify_issue("org/repo", 42)
+                    self.assertEqual(res.status, "eligible")
+                    self.assertEqual(res.reasons, ())
+                    self.assertNotIn(expected_lim, res.limitations)
+
+    def test_policy_ignores_markdown_link_targets_and_html_tags(self):
+        # Real README sentence with [declares](docs/review.md#disclosure) must NOT add disclosure note
+        readme_sentence = (
+            "It can also compare the AI assistance a pull request "
+            "[declares](docs/review.md#disclosure) with that evidence."
+        )
+        stub_readme = StubGitHub(
+            contributing="Contributions are welcome.",
+            readme=readme_sentence,
+        )
+        res_readme = Verifier(stub_readme.make_client()).verify_issue("org/repo", 42)
+        self.assertEqual(res_readme.status, "eligible")
+        self.assertEqual(res_readme.reasons, ())
+        self.assertFalse(any("disclosure" in lim.lower() for lim in res_readme.limitations))
+
+        # Ban wording hidden inside Markdown link targets or HTML tag attributes is ignored
+        link_and_html_cases = (
+            "Read our [guide](https://example.com/no-ai-generated-pull-requests) for details.",
+            'Read our <a href="https://example.com/no-ai-generated-code" title="AI-generated PRs are prohibited">guide</a>.',
+            '![status](https://img.shields.io/badge/no-ai-generated-prs-red)',
+            "See the [handbook][no-ai-prs] for style rules.\n\n[no-ai-prs]: https://example.com/no-ai-generated-code",
+        )
+        for text in link_and_html_cases:
+            with self.subTest(ignored=text[:45]):
+                stub = StubGitHub(contributing=text, readme=text)
+                res = Verifier(stub.make_client()).verify_issue("org/repo", 42)
+                self.assertEqual(res.status, "eligible")
+                self.assertEqual(res.reasons, ())
+                self.assertFalse(any("disclosure" in lim.lower() for lim in res.limitations))
+
+    def test_text_rules_finish_linearly_on_100kb_repetitive_inputs(self):
+        size = 100 * 1024
+        patterns = {
+            "open_bracket": "[" * size,
+            "open_anchor": ("<a " * ((size // 3) + 1))[:size],
+            "unclosed_link": ("[a](" * ((size // 4) + 1))[:size],
+            "nested_paren_link": ("[a]((b)" * ((size // 7) + 1))[:size],
+            "html_comment_open": ("<!--" * ((size // 4) + 1))[:size],
+            "spaces": " " * size,
+            "newlines": "\n" * size,
+        }
+        funcs = (
+            ("_analyze_policy_text", verifier._analyze_policy_text),
+            ("_asks_to_claim_before_starting", verifier._asks_to_claim_before_starting),
+            ("_has_triage_body_signal", verifier._has_triage_body_signal),
+        )
+        for name, payload in patterns.items():
+            for func_name, func in funcs:
+                with self.subTest(pattern=name, func=func_name):
+                    start = time.monotonic()
+                    func(payload)
+                    elapsed = time.monotonic() - start
+                    self.assertLess(
+                        elapsed,
+                        1.0,
+                        f"{func_name} took {elapsed:.3f}s on 100 KB {name}",
+                    )
 
 
 if __name__ == "__main__":
