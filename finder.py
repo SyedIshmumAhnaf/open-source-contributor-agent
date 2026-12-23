@@ -8,6 +8,7 @@ scores them by complexity, and emails a digest via Resend.
 import os
 import random
 import re
+import sys
 import time
 import requests
 import yaml
@@ -15,9 +16,15 @@ from datetime import datetime, timezone, timedelta
 
 # ─── Config ──────────────────────────────────────────────────────────────────
 
-GITHUB_TOKEN  = os.environ["GITHUB_TOKEN"]
-RESEND_API_KEY = os.environ["RESEND_API_KEY"]
-TO_EMAIL      = os.environ["TO_EMAIL"]
+def require_env(names: list[str]) -> None:
+    """Exit non-zero if any required environment variables are missing or empty."""
+    missing = [name for name in names if not (os.environ.get(name) or "").strip()]
+    if missing:
+        print(
+            f"Missing required environment variable(s): {', '.join(missing)}",
+            file=sys.stderr,
+        )
+        sys.exit(1)
 
 # Fallback used if skills.yaml is missing, malformed, or disables every
 # language — the scheduled run must never crash because of a config problem.
@@ -213,11 +220,15 @@ MAX_COMMENTS = 15
 # How many issues to include in the digest
 TOP_N = 8
 
-GITHUB_HEADERS = {
-    "Authorization": f"Bearer {GITHUB_TOKEN}",
-    "Accept": "application/vnd.github+json",
-    "X-GitHub-Api-Version": "2022-11-28",
-}
+def github_headers() -> dict[str, str]:
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+    token = (os.environ.get("GITHUB_TOKEN") or "").strip()
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    return headers
 
 # ─── GitHub API ───────────────────────────────────────────────────────────────
 
@@ -248,7 +259,7 @@ def search_issues(language: str, label: str, since_date: str) -> list[dict]:
     for attempt, _ in enumerate(range(3), start=1):
         resp = requests.get(
             "https://api.github.com/search/issues",
-            headers=GITHUB_HEADERS,
+            headers=github_headers(),
             params=params,
         )
         if resp.status_code == 403 and attempt < 3:
@@ -279,7 +290,7 @@ def get_repo(full_name: str, cache: dict) -> dict:
         return cache[full_name]
     resp = requests.get(
         f"https://api.github.com/repos/{full_name}",
-        headers=GITHUB_HEADERS,
+        headers=github_headers(),
     )
     resp.raise_for_status()
     cache[full_name] = resp.json()
@@ -638,16 +649,18 @@ def build_html(issues: list[dict]) -> str:
 
 
 def send_email(html: str) -> None:
+    resend_api_key = os.environ.get("RESEND_API_KEY", "")
+    to_email = os.environ.get("TO_EMAIL", "")
     subject = f"Your weekly OSS picks — {datetime.now(timezone.utc).strftime('%b %d')}"
     resp = requests.post(
         "https://api.resend.com/emails",
         headers={
-            "Authorization": f"Bearer {RESEND_API_KEY}",
+            "Authorization": f"Bearer {resend_api_key}",
             "Content-Type": "application/json",
         },
         json={
             "from": "OSS Finder <onboarding@resend.dev>",
-            "to":   [TO_EMAIL],
+            "to":   [to_email],
             "subject": subject,
             "html": html,
         },
@@ -658,7 +671,8 @@ def send_email(html: str) -> None:
 
 # ─── Entry point ─────────────────────────────────────────────────────────────
 
-if __name__ == "__main__":
+def main() -> None:
+    require_env(["GITHUB_TOKEN", "RESEND_API_KEY", "TO_EMAIL"])
     print("── OSS Issue Finder ──────────────────────────", flush=True)
     print("Searching GitHub for issues...", flush=True)
     issues = collect_issues()
@@ -671,3 +685,7 @@ if __name__ == "__main__":
         print("Sending digest email...", flush=True)
         send_email(html)
         print("Done.", flush=True)
+
+
+if __name__ == "__main__":
+    main()
