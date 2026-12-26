@@ -61,7 +61,10 @@ preferences:
   # fixes with no code-signal labels or technical workflow signals.
   avoid_docs_only: true
 
-# Target effort range (hours) for a single weekend session
-target_hours:
-  min: 4
-  max: 8
+verification:
+  enabled: true
+  max_candidates: 40
+  max_requests: 300
+  shortlist_size: 5
+  max_per_repo: 3
+  include_uncertain: false
