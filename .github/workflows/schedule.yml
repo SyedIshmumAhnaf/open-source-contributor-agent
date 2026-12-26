@@ -2,8 +2,8 @@ name: Weekly OSS Issue Finder
 
 on:
   schedule:
-    # Thursday 10pm BDT = Thursday 4pm UTC  (BDT is UTC+6)
-    - cron: '0 16 * * 4'
+    # Friday 10pm BDT = Friday 4pm UTC  (BDT is UTC+6)
+    - cron: '0 16 * * 5'
 
   # Lets you trigger a run manually from the Actions tab at any time
   workflow_dispatch:

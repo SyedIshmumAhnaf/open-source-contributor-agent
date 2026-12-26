@@ -1,6 +1,6 @@
 # OSS Issue Finder
 
-Automatically discovers, scores, and verifies beginner-friendly open source issues matched to your stack every Thursday at 10pm BDT (4pm UTC), and delivers a digest via Resend.
+Automatically discovers, scores, and verifies beginner-friendly open source issues matched to your stack every Friday at 10pm BDT (4pm UTC), and delivers a digest via Resend.
 
 ## How it works
 
@@ -68,7 +68,7 @@ Go to your repo → **Settings** → **Secrets and variables** → **Actions** �
 
 ### 6. Scheduled runs and GitHub's 60-day inactivity rule
 
-The cron fires every Thursday at 4pm UTC (10pm BDT).
+The cron fires every Friday at 4pm UTC (10pm BDT).
 
 > **Important:** GitHub automatically disables scheduled workflows in a public repository after **60 days** without repository activity (commits). If scheduled runs stop, open your repository on GitHub → **Actions** → **Weekly OSS Issue Finder** → click **Enable workflow**.
 

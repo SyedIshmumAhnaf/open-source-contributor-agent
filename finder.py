@@ -1,6 +1,6 @@
 """
 OSS Issue Finder
-Runs every Thursday at 10pm BDT via GitHub Actions.
+Runs every Friday at 10pm BDT via GitHub Actions.
 Searches GitHub for beginner-friendly issues matched to your stack,
 scores them by complexity, and emails a digest via Resend.
 """
@@ -1189,7 +1189,7 @@ def build_html(
 
   <div style="margin-top:24px;font-size:11px;color:#bbb;text-align:center;
               border-top:1px solid #e8e8e8;padding-top:16px;">
-    Generated every Thursday at 10pm BDT · Powered by GitHub Search API
+    Generated every Friday at 10pm BDT · Powered by GitHub Search API
   </div>
 
 </body>
